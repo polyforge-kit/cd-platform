@@ -1,0 +1,16 @@
+{
+  "id": "macos-electron",
+  "plugin": "macos-electron",
+  "source": {
+    "kind": "git",
+    "url": "https://gitlab.example.com/group/sample-electron-app.git",
+    "ref": "main",
+    "token_env": "GITLAB_TOKEN",
+    "username": "oauth2"
+  },
+  "settings": {
+    "project_dir": ".",
+    "output_dir": "dist",
+    "artifact_name": "PolyforgeElectronSample.app"
+  }
+}

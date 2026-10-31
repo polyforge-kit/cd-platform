@@ -1,0 +1,10 @@
+{
+  "id": "android",
+  "plugin": "android",
+  "source": {
+    "kind": "git",
+    "url": "https://gitlab.example.com/group/example-android-app.git",
+    "ref": "main"
+  },
+  "settings": {}
+}

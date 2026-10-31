@@ -1,0 +1,10 @@
+{
+  "id": "ios",
+  "plugin": "ios",
+  "source": {
+    "kind": "git",
+    "url": "https://gitlab.example.com/group/example-ios-app.git",
+    "ref": "main"
+  },
+  "settings": {}
+}

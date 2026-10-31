@@ -1,0 +1,10 @@
+{
+  "id": "web",
+  "plugin": "web",
+  "source": {
+    "kind": "git",
+    "url": "https://gitlab.example.com/group/example-web-app.git",
+    "ref": "main"
+  },
+  "settings": {}
+}

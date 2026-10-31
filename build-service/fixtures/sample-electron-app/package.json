@@ -1,0 +1,26 @@
+{
+  "name": "polyforge-electron-sample",
+  "version": "1.0.0",
+  "description": "Minimal Electron fixture for polyforge build-service",
+  "main": "main.js",
+  "author": "Polyforge",
+  "license": "UNLICENSED",
+  "private": true,
+  "devDependencies": {
+    "electron": "45.1.0",
+    "electron-builder": "26.18.0"
+  },
+  "build": {
+    "appId": "com.polyforge.buildsample",
+    "productName": "PolyforgeElectronSample",
+    "directories": {
+      "output": "dist"
+    },
+    "mac": {
+      "target": [
+        "dir"
+      ],
+      "category": "public.app-category.developer-tools"
+    }
+  }
+}
