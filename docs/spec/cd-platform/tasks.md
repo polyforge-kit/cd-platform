@@ -13,7 +13,7 @@ before that approval.
 
 ## Tasks
 
-- [ ] 1. Create the independent publish-service skeleton
+- [x] 1. Create the independent publish-service skeleton
   - Create `publish-service/go.mod` with module
     `github.com/polyforge-kit/cd-platform/publish-service`
   - Pin Go `1.27.3`, MCP SDK `v1.8.0`, and rapid `v1.3.0`
@@ -24,7 +24,7 @@ before that approval.
     test outputs, build binaries, and temporary fixture products
   - _Requirements: 1.1, 1.7, 13.1-13.7_
 
-- [ ] 2. Define the publish domain and strict target configuration
+- [x] 2. Define the publish domain and strict target configuration
   - Define `Publish_Job`, state, stage, source/published artifact metadata,
     stable errors, timeout, and ID format
   - Implement strict generic target JSON decoding with duplicate-ID rejection
@@ -35,7 +35,7 @@ before that approval.
     env names, absolute/escaping output paths, and unsafe versions
   - _Requirements: 3.1-3.8, 4.1-4.8, 6.3-6.9, 7.1-7.7_
 
-- [ ] 3. Implement plugin contract and registry
+- [x] 3. Implement plugin contract and registry
   - Define `publishtarget.Plugin`, `PublishRequest`, `SourceArtifact`, and
     `ArtifactCandidate`
   - Implement registry registration, duplicate rejection, and resolution
@@ -45,7 +45,7 @@ before that approval.
     import or concrete release-channel knowledge in platform core
   - _Requirements: 3.1-3.8, 13.7_
 
-- [ ] 4. Implement the publish job store
+- [x] 4. Implement the publish job store
   - Persist one `job.json` per `publish-` job with `0600` permissions
   - Write temp file, sync, close, and rename atomically
   - Implement create, save, get, list, and concurrent safety
@@ -55,7 +55,7 @@ before that approval.
   - Test restart recovery, terminal stability, and concurrent reads/writes
   - _Requirements: 6.3-6.9, 7.1-7.7_
 
-- [ ] 5. Implement source artifact intake and validation
+- [x] 5. Implement source artifact intake and validation
   - Validate absolute source path, configured allowed roots, symlink
     containment, regular file status, and non-empty content
   - Stream-copy the source into the job-local input directory while computing
@@ -67,7 +67,7 @@ before that approval.
     checksum mismatches, and empty files
   - _Requirements: 2.1-2.4, 8.5, 10.10, 13.3_
 
-- [ ] 6. Implement the final local artifact store
+- [x] 6. Implement the final local artifact store
   - Define the final artifact store interface
   - Accept only non-empty regular files inside the job workspace
   - Reject filenames containing path separators or parent traversal
@@ -78,7 +78,7 @@ before that approval.
     canceled contexts
   - _Requirements: 2.7-2.8, 8.1-8.7_
 
-- [ ] 7. Implement publish core state machine and single concurrency
+- [x] 7. Implement publish core state machine and single concurrency
   - Implement `Start`, `Status`, `Artifact`, and `Wait`
   - Persist `running/verifying_artifact` before launching the background job
   - Enforce exactly one running publish job; return `publish_busy` with the
@@ -92,7 +92,7 @@ before that approval.
     failure, timeout, and terminal-state tests
   - _Requirements: 2.5-2.8, 6.1-6.9, 7.1-7.7_
 
-- [ ] 8. Implement secure env and redaction boundary
+- [x] 8. Implement secure env and redaction boundary
   - Add `secure.WithoutEnv`/allowlist helpers for child processes
   - Add a streaming redacting writer that handles boundary-split secrets
   - Remove Apple, token, secret, password, API-key, certificate, npm, GitLab,
@@ -103,7 +103,7 @@ before that approval.
     argv, errors, MCP results, and artifact names
   - _Requirements: 10.1-10.10, 13.7_
 
-- [ ] 9. Implement the macOS Developer ID plugin
+- [x] 9. Implement the macOS Developer ID plugin
   - Strictly decode `input_format=app_zip`, `distribution_format=zip`,
     `output_dir`, `signing_identity_env`, and `notary_profile_env`
   - Detect system `ditto`, `plutil`, `codesign`, `xcrun`, and `spctl`
@@ -123,7 +123,7 @@ before that approval.
     path escapes, non-app content, and final naming
   - _Requirements: 4.4-4.8, 5.1-5.12, 10.1-10.10, 13.4-13.5_
 
-- [ ] 10. Implement the MCP facade
+- [x] 10. Implement the MCP facade
   - Use go-sdk `v1.8.0` to register exactly `publish.start`,
     `publish.status`, and `publish.artifact`
   - Define typed input/output DTOs with JSON schema annotations
@@ -133,7 +133,7 @@ before that approval.
   - Add a real streamable HTTP MCP client integration test for all three tools
   - _Requirements: 9.1-9.10, 10.9-10.10_
 
-- [ ] 11. Implement startup assembly and loopback runtime
+- [x] 11. Implement startup assembly and loopback runtime
   - `main.go` loads runtime config and strict targets
   - Register only `macosdeveloper.New()` in the concrete assembly point
   - Resolve and validate targets; reject unregistered plugins
@@ -145,7 +145,7 @@ before that approval.
     and missing prerequisites
   - _Requirements: 3.4-3.8, 6.6, 9.1, 10.1, 13.1-13.7_
 
-- [ ] 12. Build deterministic app-zip fixture and fake Apple toolchain
+- [x] 12. Build deterministic app-zip fixture and fake Apple toolchain
   - Add a minimal fixture archive containing exactly one `.app`,
     `Info.plist`, and an executable-shaped file
   - Add test-only fake `ditto`, `plutil`, `codesign`, `xcrun`, and `spctl`
@@ -158,7 +158,7 @@ before that approval.
     generated `.app`, `.zip`, or large binary products
   - _Requirements: 5.1-5.12, 11.1-11.3_
 
-- [ ] 13. Add cross-service acceptance with build-service output
+- [x] 13. Add cross-service acceptance with build-service output
   - Run the local build-service Electron fixture and get a real app zip path
     plus SHA-256 through `build.artifact`
   - Submit those values to the default fake-Apple publish integration
@@ -168,7 +168,7 @@ before that approval.
   - Report local Git fixture verification separately from real GitLab
   - _Requirements: 1.1-1.7, 2.1-2.8, 11.7_
 
-- [ ] 14. Add credential-gated Real Apple Acceptance
+- [x] 14. Add credential-gated Real Apple Acceptance
   - Add an opt-in test flag and require the configured identity/profile env
     references to be present
   - Skip cleanly when credentials are absent and label the result honestly
@@ -179,8 +179,11 @@ before that approval.
   - Never print or persist certificate material, API key content, passwords, or
     Keychain secrets
   - _Requirements: 10.1-10.10, 11.4-11.6_
+  - _Acceptance status: the credential-gated path is implemented and safely
+    skipped on this host because no valid Developer ID identity is configured;
+    real Apple signing and notarization remain unverified._
 
-- [ ] 15. Update documentation and runtime examples
+- [x] 15. Update documentation and runtime examples
   - Write `publish-service/README.md` with prerequisites, run command, data
     layout, config shape, environment reference variables, MCP endpoint, and
     all three tool examples
@@ -192,7 +195,7 @@ before that approval.
     distributed workers as deferred
   - _Requirements: 4.1-4.8, 9.1-9.10, 11.1-11.7, 12.1-12.9_
 
-- [ ] 16. Final self-review and architecture report
+- [x] 16. Final self-review and architecture report
   - Run `go test ./... -count=1` and `go vet ./...` in both service modules
   - Run `TestProperty1PublishCoreHasNoConcretePluginKnowledge` independently
   - Run `TestProperty5PublishSecretsNeverPersistedOrPassedToChild` independently

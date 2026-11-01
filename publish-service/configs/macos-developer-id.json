@@ -1,0 +1,11 @@
+{
+  "id": "macos-developer-id",
+  "plugin": "macos-developer-id",
+  "settings": {
+    "input_format": "app_zip",
+    "distribution_format": "zip",
+    "output_dir": "dist",
+    "signing_identity_env": "PUBLISH_CODESIGN_IDENTITY",
+    "notary_profile_env": "PUBLISH_NOTARY_KEYCHAIN_PROFILE"
+  }
+}

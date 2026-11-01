@@ -1,0 +1,27 @@
+# Runtime data
+.data/
+.mako/
+artifacts/
+jobs/
+workspaces/
+*.log
+
+# Go build and test outputs
+/bin/
+/publish-service
+/dist/
+/node_modules/
+*.test
+*.out
+coverage.*
+
+# Published and fixture outputs
+*.zip
+*.dmg
+*.app/
+*.apk
+*.aab
+fixtures/**/.build/
+fixtures/**/dist/
+fixtures/**/DerivedData/
+fixtures/**/node_modules/
