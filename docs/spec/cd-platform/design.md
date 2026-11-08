@@ -7,14 +7,15 @@
   `publish-service` milestone.
 - v1.1, 2026-11-01: move the canonical Spec source to
   `docs/spec/cd-platform/` and clarify the cross-service handoff inputs.
-- The implementation gate is this document plus the sibling
-  `requirements.md` and `tasks.md`. No `publish-service` implementation begins
-  until the architecture review approves all three.
+- v1.2, 2026-11-08: define additive read-only discovery for build and publish
+  jobs. This revision is spec-only; implementation waits for architecture
+  review of this document plus the sibling `requirements.md` and `tasks.md`.
 
 `build-service` remains governed by its existing service-level spec in
-`build-service/.kiro/specs/build-service/`. This document records the accepted
-state needed by the platform and does not retroactively rewrite that service's
-historical requirements.
+`build-service/.kiro/specs/build-service/`. That spec records the accepted
+three-tool baseline; this v1.2 platform revision supersedes only its
+exactly-three-tool statements by adding `build.list` and `updated_at`. It does
+not retroactively rewrite other historical requirements.
 
 ## Overview
 
@@ -47,7 +48,8 @@ The accepted build service currently provides:
 
 - One registered build target: `macos-electron`.
 - A real `npm ci` + project-local `electron-builder` + `ditto` plugin path.
-- Three MCP tools: `build.start`, `build.status`, `build.artifact`.
+- Three implemented MCP tools: `build.start`, `build.status`,
+  `build.artifact`; v1.2 adds `build.list` without changing them.
 - Single-running-job semantics with `build_busy`, no queue.
 - Atomic JSON job persistence and restart recovery to `interrupted`.
 - Local artifact storage with path containment, size, and SHA-256.
@@ -58,9 +60,24 @@ The accepted build service currently provides:
 - Verification through a local Git fixture. Real GitLab and real
   maker/mako projects remain configuration work and are not claimed as tested.
 
-This iteration treats those behaviors as immutable inputs. It does not rename
-the existing build module, extract shared packages, or change `build-service`
-protocols.
+This iteration keeps start, status, artifact, target, and execution behavior as
+immutable inputs. It does not rename the existing build module, extract shared
+packages, or change build execution.
+
+### Read-Only Discovery Scope
+
+The Leader path needs facts after conversational `job_id` context has been
+lost. Each service therefore adds one local query tool:
+
+- `build.list`: recent persisted build jobs, optionally filtered by state and
+  target.
+- `publish.list`: recent persisted publish jobs, optionally filtered by state
+  and target.
+
+No filter means “recent”. `state=running` and `state=failed` provide the other
+two required views. These tools read the service's existing JSON job store;
+they do not infer liveness, trigger work, join build to publish, or query test
+state.
 
 ### MVP Scope
 
@@ -97,6 +114,8 @@ only when Keychain credentials are supplied.
 - No queue, multi-jobs, distributed publish workers, RPC, or remote artifact
   download.
 - No UI, database, Docker, or public MCP binding.
+- No automatic build or publish trigger, test-service integration, Registry,
+  Agent polling loop, or cross-service job database.
 - No rewriting of `CFBundleShortVersionString`; `version` is a release record
   and filename input only.
 
@@ -181,7 +200,7 @@ cd-platform/
       sourceartifact/             # allowed-root intake, copy, hash verification
       artifact/                   # final local artifact store
       jobstore/                   # publish job JSON persistence
-      mcpfacade/                  # three MCP tools
+      mcpfacade/                  # four MCP tools after v1.2 implementation
       secure/                     # env allowlist and redacting writer
       plugins/macosdeveloper/     # first concrete publish plugin
     go.mod
@@ -367,7 +386,23 @@ chmodded to `0600`, flushed, closed, and renamed. `publish-` IDs are validated
 against a strict pattern before path construction.
 
 On startup, all persisted `running` jobs become `interrupted` with a stable
-message and finish time. The service supports one process per data directory.
+message and finish time. Recovery also sets `updated_at` to that recovery time
+before MCP binds. Terminal jobs remain unchanged. The service supports one
+process per data directory.
+
+New records set `updated_at=created_at`; every persisted state, stage, evidence,
+or terminal-error change sets it to that persistence time. Timestamps are UTC
+RFC 3339 values. A legacy record without `updated_at` is projected in memory
+using `finished_at`, otherwise `started_at`, otherwise `created_at`; reads do
+not rewrite legacy records.
+
+Both stores already expose `List`. The read-only service query takes one list
+snapshot, then filters, sorts, and limits it. Invalid-ID directories are not
+jobs and are ignored. A valid job-ID directory with a missing, undecodable,
+ID-mismatched record, unknown state/stage, or zero `created_at` is corruption:
+recovery refuses startup, and a live list returns `internal` with no partial
+result. This fail-closed rule prevents a Leader view from silently omitting
+known jobs.
 
 ### Source Artifact Intake
 
@@ -540,6 +575,50 @@ returned candidate's filename and containment.
 The server uses `github.com/modelcontextprotocol/go-sdk v1.8.0` and serves
 streamable HTTP at `http://127.0.0.1:8911/mcp`.
 
+`build-service` remains at `http://127.0.0.1:8910/mcp`. v1.2 adds one tool to
+each service, so build and publish expose four tools each.
+
+### `build.list` and `publish.list`
+
+Both tools use the same query envelope:
+
+```json
+{
+  "state": "failed",
+  "target_id": "macos-electron",
+  "limit": 20
+}
+```
+
+All fields are optional. `state` is one of `running`, `succeeded`, `failed`, or
+`interrupted`. `target_id` is an exact historical-value filter and is not
+checked against the current target catalog. `limit` defaults to 20 and accepts
+1 through 100.
+
+The service calls its existing job-store `List` once, applies exact filters,
+sorts by `(updated_at, created_at, job_id)` descending, and applies `limit`
+last. The response is:
+
+```json
+{
+  "jobs": [],
+  "has_more": false
+}
+```
+
+Each item is the corresponding service's status output, including the new
+`updated_at`. Build items carry requested ref, resolved commit, and build
+artifact metadata when present. Publish items carry release version, source
+artifact metadata, and published artifact metadata when present. This reuses
+one projection per service rather than creating a second summary model.
+
+The two tools are read-only and idempotent. They return persisted facts; they
+do not rehash artifacts or probe Git, GitLab, child processes, Apple, or
+test-service state. `build.artifact` and `publish.artifact` remain the reads
+that validate stored-file integrity. A recorded publish success from the fake
+Apple runner remains fake-toolchain evidence, never proof of Developer ID
+signing or Apple notarization.
+
 ### `publish.start`
 
 Input:
@@ -574,8 +653,9 @@ Input:
 ```
 
 Output includes target, plugin, release version, state, stage, source artifact
-metadata, timestamps, redacted error, and published artifact metadata when
-available. Read-only and idempotent.
+metadata, timestamps including `updated_at`, redacted error, and published
+artifact metadata when available. `build.status` gains the same `updated_at`
+field. Both changes are additive. Read-only and idempotent.
 
 ### `publish.artifact`
 
@@ -737,8 +817,10 @@ state ∈ {succeeded, failed, interrupted}
 - Missing identity/profile and malformed notary JSON returning
   `prerequisite_missing` or `publish_failed`.
 - Redaction across streamed log chunks and generated sentinel secrets.
-- MCP `tools/list` exactly three tools, input/output DTOs, annotations, and
-  error mappings.
+- MCP `tools/list` exactly four tools per service, input/output DTOs,
+  annotations, and error mappings.
+- Deterministic list filtering, total ordering, limit/`has_more`, legacy
+  `updated_at` fallback, restart recovery, and fail-closed corruption behavior.
 
 ### Default Integration Test
 
@@ -794,9 +876,9 @@ The CD acceptance sequence is:
 ### New Publish Target
 
 Add a concrete plugin package, plugin validation, startup assembly, target JSON,
-and target-specific tests. Keep the job schema, source artifact verifier,
-artifact store, and three MCP tool names unchanged. A target ID represents a
-release channel and platform, never a new MCP tool.
+and target-specific tests. Keep the source artifact verifier, artifact store,
+and four MCP tool names unchanged. A target ID represents a release channel
+and platform, never a new MCP tool.
 
 ### Release Catalog
 
@@ -819,19 +901,15 @@ or a genuinely different host is required. The first split would add
 node/lease/queue semantics around the existing publish job, not change plugin
 contracts or MCP tool names.
 
-## Open Questions for Architecture Approval
+## Architecture Review Gate
 
-1. Approve no shared Go layer for MVP; retain independent service internals.
-2. Approve Keychain-backed Developer ID identity and notary profile references
-   instead of passing raw Apple API key content through environment variables.
-3. Approve no new system installation; all required Apple tools are already
-   present on the host.
-4. Approve indirect app-version recording only; do not rewrite
-   `CFBundleShortVersionString` in this milestone.
-5. Approve `.zip` as the only MVP distribution format; DMG is deferred.
-6. Approve `codesign --deep` as the first signing implementation, with
-   inside-out signing or `@electron/osx-sign` as a follow-up only if real Apple
-   acceptance proves it necessary.
-7. Confirm that the real Apple credential gate may remain skipped until the
-   user supplies Keychain-backed credentials; no result will be presented as a
-   real notarization without running it.
+v1.2 proposes that `cd-platform` owns only `build.*`, `publish.*`, and their
+job models. A Gateway may later project both list results into common fields
+such as `kind`, `job_id`, `target_id`, `state`, `stage`, `error`, `updated_at`,
+and `evidence`, but the normalized schema and any unified tool name are not
+owned here.
+
+Architecture must decide whether the first Leader integration calls
+`build.list` and `publish.list` directly or whether Gateway adds that unified
+read projection. This decision does not block the two service-local contracts,
+but no Gateway field or tool is approved by this spec.

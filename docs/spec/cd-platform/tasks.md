@@ -11,6 +11,9 @@ proves real signing and notarization only when Keychain credentials exist.
 The implementation gate is approval of all three spec files. No task starts
 before that approval.
 
+Tasks 1-16 record the completed v1.1 baseline. Task 17 is the unimplemented
+v1.2 transaction and remains gated on a new architecture review.
+
 ## Tasks
 
 - [x] 1. Create the independent publish-service skeleton
@@ -209,3 +212,19 @@ before that approval.
   - Report separately: local Git fixture, real GitLab, fake Apple toolchain,
     real Developer ID signing, real notarization, and cross-service integration
   - _Requirements: 1.1-1.7, 2.1-2.8, 10.1-10.10, 11.1-11.7, 13.1-13.8_
+
+- [ ] 17. Add read-only build and publish job discovery after spec approval
+  - Add `updated_at` to both job models and status outputs, with deterministic
+    legacy fallback and restart-recovery semantics
+  - Reuse each existing job-store `List` through a service query that applies
+    exact state/target filters, total ordering, limit, and `has_more`
+  - Expose `build.list` and `publish.list` as read-only, idempotent MCP tools;
+    preserve all start behavior
+  - Fail list without partial results on a corrupt valid-ID record, and keep
+    startup fail-closed during interrupted-job recovery
+  - Test recent/running/failed queries, tie ordering, bounds, legacy records,
+    corruption, annotations, and commit/artifact evidence
+  - Update both service READMEs only with implemented behavior and retain the
+    fake-Apple versus real-Apple verification boundary
+  - Do not implement until architecture approves the v1.2 spec transaction
+  - _Requirements: 1.2, 9.2-9.11, 14.1-14.12_

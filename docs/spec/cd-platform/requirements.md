@@ -7,7 +7,10 @@
 - `build-service`：从 GitLab 或兼容 Git 的远端拉取源码，调用构建目标 plugin，产出可交付 artifact。
 - `publish-service`：消费构建 artifact，调用发布目标 plugin，完成签名、公证、分发产物和版本记录。
 
-本 Spec 覆盖 CD 平台现状与下一里程碑。`build-service` 已通过验收，行为作为现有基线保留；本次新增 `publish-service`，首个真实发布目标为 macOS Developer ID 渠道。整体闭环是：
+本 Spec 覆盖 CD 平台现状与下一里程碑。`build-service` 与
+`publish-service` 已实现并通过当前自动化验收；本次在不改变 start 行为的
+前提下，增加按最近、运行中或失败状态发现 job 的只读事实入口。真实目标仍仅为
+`macos-electron` 构建与 `macos-developer-id` 发布。整体闭环是：
 
 ```text
 GitLab / local Git
@@ -50,7 +53,7 @@ GitLab / local Git
 #### Acceptance Criteria
 
 1. THE CD_Platform SHALL contain `build-service` and `publish-service` as sibling directories with independent Go modules and independent runtime data directories.
-2. THE Build_Service SHALL retain its current accepted target `macos-electron` and its existing `build.start`, `build.status`, `build.artifact` MCP contract.
+2. THE Build_Service SHALL retain its current accepted target `macos-electron` and the behavior of its existing `build.start`, `build.status`, and `build.artifact` MCP tools; read-only discovery SHALL be additive.
 3. THE Build_Service SHALL continue to expose build artifact metadata containing absolute path, byte size, and SHA-256.
 4. WHEN `publish-service` consumes a build result, THE Publish_Service SHALL depend only on the artifact path and SHA-256 contract, not on `build-service` internal Go packages or macOS build plugin types.
 5. THE Publish_Service SHALL NOT require any source-code checkout or Git credential. It SHALL operate from the previously built artifact.
@@ -172,15 +175,16 @@ GitLab / local Git
 #### Acceptance Criteria
 
 1. THE Publish_Service SHALL expose a streamable HTTP MCP endpoint at `http://127.0.0.1:8911/mcp` by default.
-2. THE MCP_Facade SHALL expose exactly `publish.start`, `publish.status`, and `publish.artifact`.
+2. THE MCP_Facade SHALL expose exactly `publish.start`, `publish.status`, `publish.artifact`, and `publish.list`.
 3. `publish.start` SHALL accept `target_id`, `artifact_path`, `artifact_sha256`, and `version`, and return `job_id`, `state`, and `created_at`.
-4. `publish.status` SHALL accept `job_id` and return target, plugin, version, state, stage, source artifact metadata, timestamps, redacted error, and published artifact metadata when available.
+4. `publish.status` SHALL accept `job_id` and return target, plugin, version, state, stage, source artifact metadata, timestamps including `updated_at`, redacted error, and published artifact metadata when available.
 5. `publish.artifact` SHALL accept `job_id` and return the published artifact name, absolute path, size, SHA-256, content type, and version.
-6. `publish.start` SHALL be marked non-idempotent; `publish.status` and `publish.artifact` SHALL be read-only and idempotent.
+6. `publish.start` SHALL be marked non-idempotent; `publish.status`, `publish.artifact`, and `publish.list` SHALL be read-only and idempotent.
 7. THE MCP_Facade SHALL map missing target, missing job, busy service, invalid source artifact, not-ready artifact, missing prerequisite, publish failure, and internal failure to stable error codes.
 8. THE MCP_Facade SHALL only validate wire inputs, call the publish core, and map results. It SHALL NOT contain signing, notarization, plugin, or release-channel business logic.
 9. Adding a new Publish_Target SHALL use a new `target_id` and SHALL NOT add a target-specific MCP tool.
-10. THE Publish_Service SHALL be callable by a real MCP streamable HTTP client for `tools/list` and all three tools.
+10. THE Publish_Service SHALL be callable by a real MCP streamable HTTP client for `tools/list` and all four tools.
+11. `publish.list` SHALL implement the filtering, ordering, limit, evidence, recovery, and corruption semantics in Requirement 14 without requiring a `job_id`.
 
 ### Requirement 10: 凭据、安全与日志边界
 
@@ -205,7 +209,7 @@ GitLab / local Git
 
 #### Acceptance Criteria
 
-1. THE default test suite SHALL cover publish core, plugin orchestration, security redaction, path containment, state transitions, and all three MCP tools without requiring real Apple credentials.
+1. THE default test suite SHALL cover publish core, plugin orchestration, security redaction, path containment, state transitions, and all four MCP tools without requiring real Apple credentials.
 2. THE default integration test SHALL use a deterministic local app-zip fixture and injected fake Apple command executables to verify exact command sequencing and argv safety.
 3. THE fake toolchain SHALL produce a test-only distribution artifact, and the report SHALL clearly label it as not signed by a Developer ID and not notarized by Apple.
 4. THE suite SHALL include a credential-gated Real_Apple_Acceptance test that is skipped unless explicitly enabled and all required Keychain-backed credentials are present.
@@ -243,3 +247,23 @@ GitLab / local Git
 6. THE solution SHALL run `go test ./...` and `go vet ./...` in both service modules before acceptance.
 7. THE solution SHALL run Property 1 (platform core zero plugin knowledge) and Property 5 (secret non-disclosure) as independently named tests.
 8. THE solution SHALL NOT add Docker, a database, a queue, a web framework, or an object-storage SDK in MVP.
+
+### Requirement 14: 无需 job_id 的只读 job 发现
+
+**User Story:** 作为 Leader agent，我想直接查询最近、运行中或失败的构建与发布
+job，以便不依赖对话上下文保存 job ID，也能取得可追溯的全局状态事实。
+
+#### Acceptance Criteria
+
+1. THE Build_Service SHALL expose `build.list`; THE Publish_Service SHALL expose `publish.list`; neither tool SHALL create, retry, cancel, or otherwise mutate a job.
+2. EACH list tool SHALL accept optional exact filters `state` and `target_id`, plus optional `limit`; omitted filters SHALL match all persisted jobs, `limit` SHALL default to 20, and valid limits SHALL be integers from 1 through 100.
+3. THE `state` filter SHALL accept only `running`, `succeeded`, `failed`, or `interrupted`; `target_id` SHALL match persisted jobs exactly and SHALL NOT require the target to remain in the current runtime configuration.
+4. EACH service SHALL call its existing Job_Store `List` once, filter the returned snapshot, order matches by `updated_at` descending, then `created_at` descending, then `job_id` descending, and apply `limit` last.
+5. EACH list result SHALL return `jobs` and `has_more`; `has_more` SHALL be true exactly when matching jobs were omitted by `limit`. Cursor pagination and unbounded history enumeration are outside this milestone.
+6. EACH list item SHALL use that service's status-result shape and SHALL include `job_id`, target, state, stage, redacted error, `created_at`, `started_at`, `finished_at`, and `updated_at`.
+7. A build list item SHALL additionally expose `requested_ref`, `resolved_commit` when known, and stored build artifact metadata when available. A publish list item SHALL additionally expose release version, source artifact metadata when available, and published artifact metadata when available.
+8. NEW job records SHALL set `updated_at=created_at` and SHALL set `updated_at` to the UTC persistence time on every lifecycle change. A legacy record without `updated_at` SHALL be read without rewrite using `finished_at`, otherwise `started_at`, otherwise `created_at` as its deterministic fallback.
+9. BEFORE either MCP server starts, every valid persisted `running` job SHALL become `interrupted/finished` with error code `interrupted`, and its `finished_at` and `updated_at` SHALL equal the recovery time. Terminal jobs SHALL remain unchanged.
+10. A non-job directory or directory with an invalid job ID SHALL be ignored. If a valid job-ID directory has a missing, undecodable, or ID-mismatched record, an unknown state or stage, or a zero `created_at`, startup recovery and list SHALL fail closed; list SHALL return `internal` and no partial jobs, and startup SHALL not bind MCP.
+11. List and status SHALL report persisted facts only. They SHALL NOT probe Git/GitLab, child processes, Apple services, artifact file integrity, or test-service state. Existing `build.artifact` and `publish.artifact` SHALL remain the file-integrity verification reads.
+12. THE CD_Platform SHALL NOT add a cross-service database, queue, registry, UI, Agent loop, or automatic build/publish/test trigger for job discovery.
