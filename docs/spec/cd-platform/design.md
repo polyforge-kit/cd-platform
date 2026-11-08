@@ -69,15 +69,15 @@ packages, or change build execution.
 The Leader path needs facts after conversational `job_id` context has been
 lost. Each service therefore adds one local query tool:
 
-- `build.list`: recent persisted build jobs, optionally filtered by state and
+- `build.list`: recent persisted build jobs, optionally filtered by states and
   target.
-- `publish.list`: recent persisted publish jobs, optionally filtered by state
+- `publish.list`: recent persisted publish jobs, optionally filtered by states
   and target.
 
-No filter means “recent”. `state=running` and `state=failed` provide the other
-two required views. These tools read the service's existing JSON job store;
-they do not infer liveness, trigger work, join build to publish, or query test
-state.
+No filter means “recent”. `states=["running"]` and `states=["failed"]` provide
+the other two required views; multiple states use OR semantics. These tools
+read the service's existing JSON job store; they do not infer liveness, trigger
+work, join build to publish, or query test state.
 
 ### MVP Scope
 
@@ -390,19 +390,25 @@ message and finish time. Recovery also sets `updated_at` to that recovery time
 before MCP binds. Terminal jobs remain unchanged. The service supports one
 process per data directory.
 
-New records set `updated_at=created_at`; every persisted state, stage, evidence,
-or terminal-error change sets it to that persistence time. Timestamps are UTC
-RFC 3339 values. A legacy record without `updated_at` is projected in memory
-using `finished_at`, otherwise `started_at`, otherwise `created_at`; reads do
-not rewrite legacy records.
+New records set `updated_at=created_at`. A save compares persisted content while
+excluding `updated_at`: changed content receives the UTC persistence time, while
+an otherwise identical save performs no rewrite and does not refresh the time.
+Timestamps are UTC RFC 3339 values. A legacy record without `updated_at` is
+projected in memory using `finished_at`, otherwise `started_at`, otherwise
+`created_at`; reads do not rewrite legacy records.
 
-Both stores already expose `List`. The read-only service query takes one list
-snapshot, then filters, sorts, and limits it. Invalid-ID directories are not
-jobs and are ignored. A valid job-ID directory with a missing, undecodable,
-ID-mismatched record, unknown state/stage, or zero `created_at` is corruption:
-recovery refuses startup, and a live list returns `internal` with no partial
-result. This fail-closed rule prevents a Leader view from silently omitting
-known jobs.
+Both stores already expose `List`. The read-only service query takes one scan
+snapshot, then filters, sorts, and limits healthy items. Invalid-ID directories
+are not jobs and are ignored. A valid job-ID directory with a missing,
+unreadable, undecodable, ID-mismatched, unknown-state/stage, or zero-`created_at`
+record produces a safe `corrupt_job_record` issue; it does not hide healthy
+items. Issues contain the expected job ID and record path when determinable,
+never raw corrupt content, and sort by job ID then path ascending.
+
+Failure to read or completely enumerate the data root prevents a trustworthy
+snapshot and returns `internal` without items. Startup recovery remains stricter:
+any corrupt valid-ID record prevents MCP from binding, so no persisted
+`running` state is presented without recovery.
 
 ### Source Artifact Intake
 
@@ -584,16 +590,17 @@ Both tools use the same query envelope:
 
 ```json
 {
-  "state": "failed",
+  "states": ["running", "failed"],
   "target_id": "macos-electron",
   "limit": 20
 }
 ```
 
-All fields are optional. `state` is one of `running`, `succeeded`, `failed`, or
-`interrupted`. `target_id` is an exact historical-value filter and is not
-checked against the current target catalog. `limit` defaults to 20 and accepts
-1 through 100.
+All fields are optional. When present, `states` is a non-empty, duplicate-free
+array of `running`, `succeeded`, `failed`, or `interrupted`; an item matches any
+listed state. `target_id` is an exact historical-value filter and is not checked
+against the current target catalog. `limit` defaults to 20 and accepts 1
+through 100. This matches the cross-domain `test.list` query semantics.
 
 The service calls its existing job-store `List` once, applies exact filters,
 sorts by `(updated_at, created_at, job_id)` descending, and applies `limit`
@@ -601,8 +608,9 @@ last. The response is:
 
 ```json
 {
-  "jobs": [],
-  "has_more": false
+  "items": [],
+  "has_more": false,
+  "issues": []
 }
 ```
 
@@ -612,12 +620,32 @@ artifact metadata when present. Publish items carry release version, source
 artifact metadata, and published artifact metadata when present. This reuses
 one projection per service rather than creating a second summary model.
 
-The two tools are read-only and idempotent. They return persisted facts; they
-do not rehash artifacts or probe Git, GitLab, child processes, Apple, or
-test-service state. `build.artifact` and `publish.artifact` remain the reads
-that validate stored-file integrity. A recorded publish success from the fake
-Apple runner remains fake-toolchain evidence, never proof of Developer ID
-signing or Apple notarization.
+`has_more` means only that healthy matches were truncated by `limit`; issues do
+not affect it. Issues describe the complete scan and are not hidden by state or
+target filters. Each corrupt valid-ID record becomes:
+
+```json
+{
+  "code": "corrupt_job_record",
+  "job_id": "job-...",
+  "path": "/absolute/data/jobs/job-.../job.json"
+}
+```
+
+Healthy items also contain `evidence_refs`. Only existing regular files inside
+the service-owned job/workspace/artifact roots after path resolution are
+included: the job record, the build/publish log, and any source or final
+artifact paths recorded by the job. Refs use `{ "kind", "path" }`, with kind
+values `job_record`, `log`, or `artifact`; ordering is that kind order followed
+by path ascending. A missing, escaping, or non-regular log/artifact is omitted,
+not promoted to a corruption issue.
+
+The two tools are read-only and idempotent. Apart from checking evidence-path
+existence, they do not rehash/read artifact content or probe Git, GitLab, child
+processes, Apple, or test-service state. `build.artifact` and
+`publish.artifact` remain the reads that validate stored-file integrity. A
+recorded publish success from the fake Apple runner remains fake-toolchain
+evidence, never proof of Developer ID signing or Apple notarization.
 
 ### `publish.start`
 
@@ -819,8 +847,9 @@ state ∈ {succeeded, failed, interrupted}
 - Redaction across streamed log chunks and generated sentinel secrets.
 - MCP `tools/list` exactly four tools per service, input/output DTOs,
   annotations, and error mappings.
-- Deterministic list filtering, total ordering, limit/`has_more`, legacy
-  `updated_at` fallback, restart recovery, and fail-closed corruption behavior.
+- Deterministic multi-state filtering, total ordering, limit/`has_more`,
+  idempotent-save timestamps, legacy fallback, evidence refs, partial success
+  with sorted corruption issues, and fail-closed startup recovery.
 
 ### Default Integration Test
 
@@ -901,15 +930,10 @@ or a genuinely different host is required. The first split would add
 node/lease/queue semantics around the existing publish job, not change plugin
 contracts or MCP tool names.
 
-## Architecture Review Gate
+## Leader Integration Boundary
 
-v1.2 proposes that `cd-platform` owns only `build.*`, `publish.*`, and their
-job models. A Gateway may later project both list results into common fields
-such as `kind`, `job_id`, `target_id`, `state`, `stage`, `error`, `updated_at`,
-and `evidence`, but the normalized schema and any unified tool name are not
-owned here.
-
-Architecture must decide whether the first Leader integration calls
-`build.list` and `publish.list` directly or whether Gateway adds that unified
-read projection. This decision does not block the two service-local contracts,
-but no Gateway field or tool is approved by this spec.
+`cd-platform` owns only `build.*`, `publish.*`, and their job models. The first
+Leader mainline uses a cross-domain Skill to call `build.list`, `publish.list`,
+and the separate test fact source directly. This milestone does not add a
+Gateway projection service or define a unified Gateway tool/schema. Any future
+projection requires a separate architecture decision.
