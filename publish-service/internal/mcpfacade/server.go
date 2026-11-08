@@ -15,6 +15,7 @@ import (
 type PublishService interface {
 	Start(ctx context.Context, request publishtarget.StartRequest) (publishtarget.Job, error)
 	Status(ctx context.Context, jobID string) (publishtarget.Job, error)
+	List(ctx context.Context, request publishtarget.ListRequest) (publishtarget.ListResult, error)
 	Artifact(ctx context.Context, jobID string) (publishtarget.PublishedArtifact, error)
 }
 
@@ -35,6 +36,12 @@ type jobInput struct {
 	JobID string `json:"job_id" jsonschema:"publish job id returned by publish.start"`
 }
 
+type listInput struct {
+	States   []string `json:"states,omitempty" jsonschema:"optional non-empty unique job states"`
+	TargetID string   `json:"target_id,omitempty" jsonschema:"optional exact historical target id"`
+	Limit    int      `json:"limit,omitempty" jsonschema:"maximum items from 1 through 100; defaults to 20"`
+}
+
 type statusOutput struct {
 	JobID             string                           `json:"job_id"`
 	TargetID          string                           `json:"target_id"`
@@ -43,11 +50,19 @@ type statusOutput struct {
 	State             string                           `json:"state"`
 	Stage             string                           `json:"stage"`
 	CreatedAt         time.Time                        `json:"created_at"`
+	UpdatedAt         time.Time                        `json:"updated_at"`
 	StartedAt         *time.Time                       `json:"started_at"`
 	FinishedAt        *time.Time                       `json:"finished_at"`
 	SourceArtifact    *publishtarget.SourceArtifact    `json:"source_artifact"`
 	PublishedArtifact *publishtarget.PublishedArtifact `json:"published_artifact"`
 	Error             *publishtarget.JobError          `json:"error"`
+	EvidenceRefs      []publishtarget.EvidenceRef      `json:"evidence_refs,omitempty"`
+}
+
+type listOutput struct {
+	Items   []statusOutput            `json:"items"`
+	HasMore bool                      `json:"has_more"`
+	Issues  []publishtarget.ListIssue `json:"issues"`
 }
 
 type artifactOutput struct {
@@ -60,6 +75,14 @@ type artifactOutput struct {
 }
 
 func New(service PublishService) http.Handler {
+	server := newServer(service)
+	return mcp.NewStreamableHTTPHandler(
+		func(*http.Request) *mcp.Server { return server },
+		nil,
+	)
+}
+
+func newServer(service PublishService) *mcp.Server {
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    "polyforge-publish-service",
 		Version: "0.1.0",
@@ -117,20 +140,47 @@ func New(service PublishService) http.Handler {
 		if err != nil {
 			return nil, statusOutput{}, mapError(err)
 		}
-		return nil, statusOutput{
-			JobID:             job.JobID,
-			TargetID:          job.TargetID,
-			PluginID:          job.PluginID,
-			ReleaseVersion:    job.ReleaseVersion,
-			State:             string(job.State),
-			Stage:             string(job.Stage),
-			CreatedAt:         job.CreatedAt,
-			StartedAt:         job.StartedAt,
-			FinishedAt:        job.FinishedAt,
-			SourceArtifact:    job.SourceArtifact,
-			PublishedArtifact: job.PublishedArtifact,
-			Error:             job.Error,
-		}, nil
+		return nil, statusFromJob(job, nil), nil
+	})
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "publish.list",
+		Title:       "List publish jobs",
+		Description: "Read recent persisted publish jobs with optional state and target filters.",
+		Annotations: &mcp.ToolAnnotations{
+			IdempotentHint: true,
+			ReadOnlyHint:   true,
+		},
+	}, func(
+		ctx context.Context,
+		_ *mcp.CallToolRequest,
+		input listInput,
+	) (*mcp.CallToolResult, listOutput, error) {
+		states := make([]publishtarget.State, len(input.States))
+		if input.States == nil {
+			states = nil
+		} else {
+			for index, state := range input.States {
+				states[index] = publishtarget.State(state)
+			}
+		}
+		result, err := service.List(ctx, publishtarget.ListRequest{
+			States:   states,
+			TargetID: input.TargetID,
+			Limit:    input.Limit,
+		})
+		if err != nil {
+			return nil, listOutput{}, mapError(err)
+		}
+		items := make([]statusOutput, len(result.Items))
+		for index, item := range result.Items {
+			items[index] = statusFromJob(item.Job, item.EvidenceRefs)
+		}
+		issues := append([]publishtarget.ListIssue(nil), result.Issues...)
+		if issues == nil {
+			issues = []publishtarget.ListIssue{}
+		}
+		return nil, listOutput{Items: items, HasMore: result.HasMore, Issues: issues}, nil
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
@@ -163,10 +213,26 @@ func New(service PublishService) http.Handler {
 		}, nil
 	})
 
-	return mcp.NewStreamableHTTPHandler(
-		func(*http.Request) *mcp.Server { return server },
-		nil,
-	)
+	return server
+}
+
+func statusFromJob(job publishtarget.Job, evidenceRefs []publishtarget.EvidenceRef) statusOutput {
+	return statusOutput{
+		JobID:             job.JobID,
+		TargetID:          job.TargetID,
+		PluginID:          job.PluginID,
+		ReleaseVersion:    job.ReleaseVersion,
+		State:             string(job.State),
+		Stage:             string(job.Stage),
+		CreatedAt:         job.CreatedAt,
+		UpdatedAt:         job.UpdatedAt,
+		StartedAt:         job.StartedAt,
+		FinishedAt:        job.FinishedAt,
+		SourceArtifact:    job.SourceArtifact,
+		PublishedArtifact: job.PublishedArtifact,
+		Error:             job.Error,
+		EvidenceRefs:      evidenceRefs,
+	}
 }
 
 func mapError(err error) error {

@@ -119,6 +119,94 @@ func TestSingleConcurrencySuccessAndArtifactNotReady(t *testing.T) {
 	}
 }
 
+func TestListFiltersOrdersLimitsAndKeepsIssues(t *testing.T) {
+	plugin := testPlugin{
+		id: "test-plugin",
+		publish: func(context.Context, publishtarget.PublishRequest) (publishtarget.ArtifactCandidate, error) {
+			return publishtarget.ArtifactCandidate{}, nil
+		},
+	}
+	service, _, _ := newTestService(t, plugin, nil)
+	store := service.jobs.(*jobstore.Store)
+	base := time.Date(2026, 11, 8, 4, 0, 0, 0, time.UTC)
+	jobs := []publishtarget.Job{
+		{
+			Version: 1, JobID: "publish-list-a", TargetID: "mac", PluginID: "test-plugin",
+			ReleaseVersion: "1.0.0", State: publishtarget.StateFailed, Stage: publishtarget.StageFinished,
+			CreatedAt: base, UpdatedAt: base.Add(time.Minute),
+		},
+		{
+			Version: 1, JobID: "publish-list-c", TargetID: "mac", PluginID: "test-plugin",
+			ReleaseVersion: "1.0.1", State: publishtarget.StateRunning, Stage: publishtarget.StagePublishing,
+			CreatedAt: base, UpdatedAt: base.Add(2 * time.Minute),
+		},
+		{
+			Version: 1, JobID: "publish-list-b", TargetID: "other", PluginID: "test-plugin",
+			ReleaseVersion: "1.0.2", State: publishtarget.StateFailed, Stage: publishtarget.StageFinished,
+			CreatedAt: base, UpdatedAt: base.Add(time.Minute),
+		},
+	}
+	for _, job := range jobs {
+		if err := store.Create(job); err != nil {
+			t.Fatal(err)
+		}
+	}
+	corruptDir := filepath.Join(store.Root(), "publish-list-corrupt")
+	if err := os.MkdirAll(corruptDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corruptDir, "job.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := service.List(context.Background(), publishtarget.ListRequest{
+		States: []publishtarget.State{publishtarget.StateRunning, publishtarget.StateFailed},
+		Limit:  2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Items) != 2 || !result.HasMore || result.Items[0].Job.JobID != "publish-list-c" || result.Items[1].Job.JobID != "publish-list-b" {
+		t.Fatalf("list result = %+v", result)
+	}
+	if len(result.Issues) != 1 || result.Issues[0].JobID != "publish-list-corrupt" {
+		t.Fatalf("issues = %+v", result.Issues)
+	}
+
+	filtered, err := service.List(context.Background(), publishtarget.ListRequest{
+		States:   []publishtarget.State{publishtarget.StateFailed},
+		TargetID: "mac",
+		Limit:    10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(filtered.Items) != 1 || filtered.Items[0].Job.JobID != "publish-list-a" || len(filtered.Issues) != 1 {
+		t.Fatalf("filtered result = %+v", filtered)
+	}
+}
+
+func TestListRejectsInvalidRequests(t *testing.T) {
+	plugin := testPlugin{
+		id: "test-plugin",
+		publish: func(context.Context, publishtarget.PublishRequest) (publishtarget.ArtifactCandidate, error) {
+			return publishtarget.ArtifactCandidate{}, nil
+		},
+	}
+	service, _, _ := newTestService(t, plugin, nil)
+	for _, request := range []publishtarget.ListRequest{
+		{States: []publishtarget.State{}},
+		{States: []publishtarget.State{publishtarget.StateFailed, publishtarget.StateFailed}},
+		{States: []publishtarget.State{"unknown"}},
+		{Limit: -1},
+		{Limit: 101},
+		{TargetID: " mac "},
+	} {
+		_, err := service.List(context.Background(), request)
+		requireCode(t, err, publishtarget.ErrorInvalidArgument)
+	}
+}
+
 func TestSourceValidationFailureDoesNotInvokePlugin(t *testing.T) {
 	var calls atomic.Int32
 	plugin := testPlugin{

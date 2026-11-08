@@ -125,6 +125,92 @@ func TestSingleConcurrencyAndArtifactNotReady(t *testing.T) {
 	}
 }
 
+func TestListFiltersOrdersLimitsAndKeepsIssues(t *testing.T) {
+	dataDir := t.TempDir()
+	service := newTestService(t, immediateSource{}, &successfulPlugin{}, dataDir)
+	store := service.jobs.(*jobstore.Store)
+	base := time.Date(2026, 11, 8, 3, 0, 0, 0, time.UTC)
+	jobs := []buildtarget.Job{
+		{
+			Version: 1, JobID: "job-list-a", TargetID: "desktop", PluginID: "test.plugin",
+			RequestedRef: "main", ResolvedCommit: strings.Repeat("a", 40), State: buildtarget.StateFailed,
+			Stage: buildtarget.StageFinished, CreatedAt: base, UpdatedAt: base.Add(time.Minute),
+		},
+		{
+			Version: 1, JobID: "job-list-c", TargetID: "desktop", PluginID: "test.plugin",
+			RequestedRef: "main", State: buildtarget.StateRunning, Stage: buildtarget.StageBuilding,
+			CreatedAt: base, UpdatedAt: base.Add(2 * time.Minute),
+		},
+		{
+			Version: 1, JobID: "job-list-b", TargetID: "other", PluginID: "test.plugin",
+			RequestedRef: "main", State: buildtarget.StateFailed, Stage: buildtarget.StageFinished,
+			CreatedAt: base, UpdatedAt: base.Add(time.Minute),
+		},
+	}
+	for _, job := range jobs {
+		if err := store.Create(job); err != nil {
+			t.Fatal(err)
+		}
+	}
+	corruptDir := filepath.Join(store.Root(), "job-list-corrupt")
+	if err := os.MkdirAll(corruptDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corruptDir, "job.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := service.List(context.Background(), buildtarget.ListRequest{
+		States: []buildtarget.State{buildtarget.StateRunning, buildtarget.StateFailed},
+		Limit:  2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Items) != 2 || !result.HasMore {
+		t.Fatalf("list result = %+v", result)
+	}
+	if result.Items[0].Job.JobID != "job-list-c" || result.Items[1].Job.JobID != "job-list-b" {
+		t.Fatalf("ordered items = %+v", result.Items)
+	}
+	if len(result.Issues) != 1 || result.Issues[0].JobID != "job-list-corrupt" {
+		t.Fatalf("issues = %+v", result.Issues)
+	}
+
+	filtered, err := service.List(context.Background(), buildtarget.ListRequest{
+		States:   []buildtarget.State{buildtarget.StateFailed},
+		TargetID: "desktop",
+		Limit:    10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(filtered.Items) != 1 || filtered.Items[0].Job.JobID != "job-list-a" || filtered.HasMore {
+		t.Fatalf("filtered result = %+v", filtered)
+	}
+	if len(filtered.Issues) != 1 {
+		t.Fatalf("filters hid issues: %+v", filtered.Issues)
+	}
+}
+
+func TestListRejectsInvalidRequests(t *testing.T) {
+	service := newTestService(t, immediateSource{}, &successfulPlugin{}, t.TempDir())
+	for _, request := range []buildtarget.ListRequest{
+		{States: []buildtarget.State{}},
+		{States: []buildtarget.State{buildtarget.StateFailed, buildtarget.StateFailed}},
+		{States: []buildtarget.State{"unknown"}},
+		{Limit: -1},
+		{Limit: 101},
+		{TargetID: " desktop "},
+	} {
+		_, err := service.List(context.Background(), request)
+		var coded buildtarget.CodedError
+		if !errors.As(err, &coded) || coded.ErrorCode() != buildtarget.ErrorInvalidArgument {
+			t.Fatalf("List(%+v) error = %v", request, err)
+		}
+	}
+}
+
 func TestPluginReceivesEnvironmentWithoutSourceCredentials(t *testing.T) {
 	const tokenEnv = "POLYFORGE_BUILD_TEST_TOKEN"
 	t.Setenv(tokenEnv, "token-sentinel-plugin-boundary")

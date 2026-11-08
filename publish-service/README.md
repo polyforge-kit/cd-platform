@@ -6,9 +6,9 @@ target, stores the distributable archive, and exposes the workflow through MCP.
 
 ```text
 GitLab / local Git fixture
-  -> build-service : build.start / build.status / build.artifact
+  -> build-service : build.start / build.status / build.artifact / build.list
   -> artifact handoff : absolute path + lowercase SHA-256
-  -> publish-service : publish.start / publish.status / publish.artifact
+  -> publish-service : publish.start / publish.status / publish.artifact / publish.list
 ```
 
 The two services are independent Go modules. Their stable seam is a file path
@@ -91,7 +91,7 @@ not fall back to ad-hoc signing or skip notarization.
 
 ## MCP Tools
 
-The service exposes exactly three tools. Adding a publish target does not add
+The service exposes exactly four tools. Adding a publish target does not add
 or change the tool contract.
 
 ### `publish.start`
@@ -126,6 +126,20 @@ metadata, published metadata, and a stable redacted error when applicable.
 
 Only a succeeded job can return its absolute artifact path, byte size, SHA-256,
 content type, and version.
+
+### `publish.list`
+
+```json
+{"states":["running","failed"],"target_id":"macos-developer-id","limit":20}
+```
+
+All fields are optional. `states` is a non-empty, duplicate-free OR filter;
+`limit` defaults to 20 and accepts 1 through 100. The response contains
+`items`, `has_more`, and `issues`, with items ordered by `updated_at`,
+`created_at`, then `job_id`, all descending. Healthy items include existing,
+service-owned job-record, log, and artifact `evidence_refs`. A corrupt
+individual job record becomes a safe `corrupt_job_record` issue without hiding
+healthy jobs. The list does not verify artifact hashes or claim Apple trust.
 
 ## macOS Release Sequence
 
@@ -162,6 +176,11 @@ $PUBLISH_SERVICE_DATA_DIR/
 Job JSON is written with `0600` permissions through temp-file, sync, close, and
 rename. On restart, persisted `running` jobs become `interrupted`.
 
+`updated_at` changes only when persisted job content changes; identical saves
+do not refresh it. Legacy records derive it from `finished_at`, then
+`started_at`, then `created_at`. Startup recovery remains fail-closed if a valid
+job directory contains a corrupt record.
+
 The source artifact path in a job record points to the verified job-local copy,
 not the caller's original path.
 
@@ -171,7 +190,7 @@ Default automated integration uses a deterministic `.app` zip and an injected
 fake Apple command runner. It verifies:
 
 - `publish.start -> running -> succeeded -> publish.artifact`.
-- Exactly three MCP tools and their annotations.
+- Exactly four MCP tools and their annotations.
 - `publish_busy`, `artifact_not_ready`, unknown targets, and unknown jobs.
 - Requested and copied source SHA-256.
 - Final zip contents, size, and SHA-256.

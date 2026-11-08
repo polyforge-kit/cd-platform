@@ -74,16 +74,26 @@ release credential variables before starting child processes.
 
 ## MCP Tools
 
-The service exposes exactly three tools:
+The service exposes exactly four tools:
 
 - `build.start` with `{"target_id":"macos-electron","ref":"main"}`
 - `build.status` with `{"job_id":"job-..."}`
 - `build.artifact` with `{"job_id":"job-..."}`
+- `build.list` with optional `states`, exact `target_id`, and `limit`
 
 `build.start` is asynchronous. The MVP runs at most one build at a time; another
 start returns `build_busy` with the active job ID and does not queue work.
 Adding a future build target does not add or change MCP tools; callers use a
 different `target_id`.
+
+`build.list` needs no job ID. With no filters it returns the most recently
+updated jobs; use `{"states":["running"]}` or `{"states":["failed"]}` for
+those views. `states` is a non-empty, duplicate-free OR filter and `limit`
+defaults to 20 with a maximum of 100. Results use `items`, `has_more`, and
+`issues`, ordered by `updated_at`, `created_at`, then `job_id`, all descending.
+Each healthy item includes existing, service-owned `evidence_refs`. A corrupt
+individual job record appears as a safe `corrupt_job_record` issue without
+hiding healthy jobs.
 
 ## Artifact
 
@@ -110,7 +120,10 @@ $BUILD_SERVICE_DATA_DIR/
 ```
 
 Job records are replaced atomically with a temporary file and rename. On
-startup, jobs left in `running` are changed to `interrupted`.
+startup, jobs left in `running` are changed to `interrupted`. `updated_at`
+changes only when persisted job content changes; legacy records derive it from
+`finished_at`, then `started_at`, then `created_at`. Recovery remains
+fail-closed if a valid job directory contains a corrupt record.
 
 ## Verification Boundary
 

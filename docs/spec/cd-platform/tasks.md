@@ -213,7 +213,7 @@ v1.2 transaction and remains gated on a new architecture review.
     real Developer ID signing, real notarization, and cross-service integration
   - _Requirements: 1.1-1.7, 2.1-2.8, 10.1-10.10, 11.1-11.7, 13.1-13.8_
 
-- [ ] 17. Add read-only build and publish job discovery after spec approval
+- [x] 17. Add read-only build and publish job discovery after spec approval
   - Add `updated_at` to both job models and status outputs, with no refresh on
     identical saves, deterministic legacy fallback, and restart recovery
   - Reuse each existing job-store `List` through a service query that applies

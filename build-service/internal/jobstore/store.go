@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -20,6 +21,7 @@ var jobIDPattern = regexp.MustCompile(`^job-[A-Za-z0-9-]+$`)
 type Store struct {
 	root string
 	mu   sync.RWMutex
+	now  func() time.Time
 }
 
 func New(root string) (*Store, error) {
@@ -30,7 +32,7 @@ func New(root string) (*Store, error) {
 	if err := os.MkdirAll(absolute, 0o700); err != nil {
 		return nil, fmt.Errorf("create job store root: %w", err)
 	}
-	return &Store{root: absolute}, nil
+	return &Store{root: absolute, now: time.Now}, nil
 }
 
 func (s *Store) Root() string {
@@ -39,6 +41,12 @@ func (s *Store) Root() string {
 
 func (s *Store) Create(job buildtarget.Job) error {
 	if err := validateJobID(job.JobID); err != nil {
+		return err
+	}
+	if job.UpdatedAt.IsZero() {
+		job.UpdatedAt = job.CreatedAt
+	}
+	if err := validateJob(job, job.JobID); err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -62,6 +70,17 @@ func (s *Store) Save(job buildtarget.Job) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	existing, err := s.readLocked(job.JobID)
+	if err == nil && sameJobContent(existing, job) {
+		return nil
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("read existing job: %w", err)
+	}
+	job.UpdatedAt = s.now().UTC()
+	if err := validateJob(job, job.JobID); err != nil {
+		return err
+	}
 	return s.writeLocked(job)
 }
 
@@ -74,29 +93,42 @@ func (s *Store) Get(jobID string) (buildtarget.Job, error) {
 	return s.readLocked(jobID)
 }
 
-func (s *Store) List() ([]buildtarget.Job, error) {
+func (s *Store) List() (buildtarget.JobListSnapshot, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	entries, err := os.ReadDir(s.root)
 	if err != nil {
-		return nil, fmt.Errorf("list jobs: %w", err)
+		return buildtarget.JobListSnapshot{}, fmt.Errorf("list jobs: %w", err)
 	}
-	jobs := make([]buildtarget.Job, 0, len(entries))
+	snapshot := buildtarget.JobListSnapshot{
+		Items: make([]buildtarget.JobListEntry, 0, len(entries)),
+	}
 	for _, entry := range entries {
 		if !entry.IsDir() || !jobIDPattern.MatchString(entry.Name()) {
 			continue
 		}
 		job, err := s.readLocked(entry.Name())
 		if err != nil {
-			return nil, fmt.Errorf("read job %s: %w", entry.Name(), err)
+			snapshot.Issues = append(snapshot.Issues, buildtarget.ListIssue{
+				Code:  buildtarget.ListIssueCorruptJob,
+				JobID: entry.Name(),
+				Path:  filepath.Join(s.jobDir(entry.Name()), "job.json"),
+			})
+			continue
 		}
-		jobs = append(jobs, job)
+		snapshot.Items = append(snapshot.Items, buildtarget.JobListEntry{
+			Job:          job,
+			EvidenceRefs: s.evidenceRefs(job),
+		})
 	}
-	sort.Slice(jobs, func(i, j int) bool {
-		return jobs[i].CreatedAt.Before(jobs[j].CreatedAt)
+	sort.Slice(snapshot.Issues, func(i, j int) bool {
+		if snapshot.Issues[i].JobID != snapshot.Issues[j].JobID {
+			return snapshot.Issues[i].JobID < snapshot.Issues[j].JobID
+		}
+		return snapshot.Issues[i].Path < snapshot.Issues[j].Path
 	})
-	return jobs, nil
+	return snapshot, nil
 }
 
 func (s *Store) InterruptRunning(now time.Time) ([]string, error) {
@@ -123,6 +155,7 @@ func (s *Store) InterruptRunning(now time.Time) ([]string, error) {
 		job.State = buildtarget.StateInterrupted
 		job.Stage = buildtarget.StageFinished
 		job.FinishedAt = &finished
+		job.UpdatedAt = finished
 		job.Error = &buildtarget.JobError{
 			Code:    "interrupted",
 			Message: "service restarted while build was running",
@@ -213,7 +246,110 @@ func (s *Store) readLocked(jobID string) (buildtarget.Job, error) {
 	if job.JobID != jobID {
 		return buildtarget.Job{}, fmt.Errorf("job record id mismatch")
 	}
+	if err := validateJob(job, jobID); err != nil {
+		return buildtarget.Job{}, err
+	}
+	if job.UpdatedAt.IsZero() {
+		job.UpdatedAt = fallbackUpdatedAt(job.CreatedAt, job.StartedAt, job.FinishedAt)
+	}
 	return job, nil
+}
+
+func (s *Store) evidenceRefs(job buildtarget.Job) []buildtarget.EvidenceRef {
+	jobDir := s.jobDir(job.JobID)
+	refs := make([]buildtarget.EvidenceRef, 0, 3)
+	refs = appendExistingRef(refs, buildtarget.EvidenceKindJobRecord, filepath.Join(jobDir, "job.json"), s.root)
+	refs = appendExistingRef(refs, buildtarget.EvidenceKindLog, filepath.Join(jobDir, "build.log"), jobDir)
+	if job.Artifact != nil {
+		artifactRoot := filepath.Join(filepath.Dir(s.root), "artifacts", job.JobID)
+		refs = appendExistingRef(refs, buildtarget.EvidenceKindArtifact, job.Artifact.Path, artifactRoot)
+	}
+	sortEvidenceRefs(refs)
+	return refs
+}
+
+func appendExistingRef(
+	refs []buildtarget.EvidenceRef,
+	kind string,
+	path string,
+	root string,
+) []buildtarget.EvidenceRef {
+	if path == "" {
+		return refs
+	}
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return refs
+	}
+	resolved, err := filepath.EvalSymlinks(absolute)
+	if err != nil {
+		return refs
+	}
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil || !pathWithin(resolvedRoot, resolved) {
+		return refs
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || !info.Mode().IsRegular() {
+		return refs
+	}
+	return append(refs, buildtarget.EvidenceRef{Kind: kind, Path: absolute})
+}
+
+func sortEvidenceRefs(refs []buildtarget.EvidenceRef) {
+	rank := map[string]int{
+		buildtarget.EvidenceKindJobRecord: 0,
+		buildtarget.EvidenceKindLog:       1,
+		buildtarget.EvidenceKindArtifact:  2,
+	}
+	sort.Slice(refs, func(i, j int) bool {
+		if rank[refs[i].Kind] != rank[refs[j].Kind] {
+			return rank[refs[i].Kind] < rank[refs[j].Kind]
+		}
+		return refs[i].Path < refs[j].Path
+	})
+}
+
+func pathWithin(root, candidate string) bool {
+	relative, err := filepath.Rel(root, candidate)
+	if err != nil {
+		return false
+	}
+	return relative != ".." &&
+		!strings.HasPrefix(relative, ".."+string(filepath.Separator)) &&
+		!filepath.IsAbs(relative)
+}
+
+func validateJob(job buildtarget.Job, expectedID string) error {
+	if job.JobID != expectedID {
+		return fmt.Errorf("job record id mismatch")
+	}
+	if !job.State.Valid() {
+		return fmt.Errorf("job record has unknown state")
+	}
+	if !job.Stage.Valid() {
+		return fmt.Errorf("job record has unknown stage")
+	}
+	if job.CreatedAt.IsZero() {
+		return fmt.Errorf("job record has zero created_at")
+	}
+	return nil
+}
+
+func fallbackUpdatedAt(created time.Time, started, finished *time.Time) time.Time {
+	if finished != nil {
+		return finished.UTC()
+	}
+	if started != nil {
+		return started.UTC()
+	}
+	return created.UTC()
+}
+
+func sameJobContent(left, right buildtarget.Job) bool {
+	left.UpdatedAt = time.Time{}
+	right.UpdatedAt = time.Time{}
+	return reflect.DeepEqual(left, right)
 }
 
 func (s *Store) jobDir(jobID string) string {

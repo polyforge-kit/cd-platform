@@ -23,6 +23,10 @@ func (s State) Terminal() bool {
 	return s == StateSucceeded || s == StateFailed || s == StateInterrupted
 }
 
+func (s State) Valid() bool {
+	return s == StateRunning || s.Terminal()
+}
+
 type Stage string
 
 const (
@@ -31,6 +35,15 @@ const (
 	StageStoringArtifact   Stage = "storing_artifact"
 	StageFinished          Stage = "finished"
 )
+
+func (s Stage) Valid() bool {
+	switch s {
+	case StageVerifyingArtifact, StagePublishing, StageStoringArtifact, StageFinished:
+		return true
+	default:
+		return false
+	}
+}
 
 const (
 	ErrorInvalidArgument       = "invalid_argument"
@@ -80,11 +93,52 @@ type Job struct {
 	State             State              `json:"state"`
 	Stage             Stage              `json:"stage"`
 	CreatedAt         time.Time          `json:"created_at"`
+	UpdatedAt         time.Time          `json:"updated_at,omitempty"`
 	StartedAt         *time.Time         `json:"started_at,omitempty"`
 	FinishedAt        *time.Time         `json:"finished_at,omitempty"`
 	SourceArtifact    *SourceArtifact    `json:"source_artifact,omitempty"`
 	PublishedArtifact *PublishedArtifact `json:"published_artifact,omitempty"`
 	Error             *JobError          `json:"error,omitempty"`
+}
+
+type EvidenceRef struct {
+	Kind string `json:"kind"`
+	Path string `json:"path"`
+}
+
+const (
+	EvidenceKindJobRecord = "job_record"
+	EvidenceKindLog       = "log"
+	EvidenceKindArtifact  = "artifact"
+	ListIssueCorruptJob   = "corrupt_job_record"
+)
+
+type ListIssue struct {
+	Code  string `json:"code"`
+	JobID string `json:"job_id,omitempty"`
+	Path  string `json:"path,omitempty"`
+}
+
+type JobListEntry struct {
+	Job          Job
+	EvidenceRefs []EvidenceRef
+}
+
+type JobListSnapshot struct {
+	Items  []JobListEntry
+	Issues []ListIssue
+}
+
+type ListRequest struct {
+	States   []State
+	TargetID string
+	Limit    int
+}
+
+type ListResult struct {
+	Items   []JobListEntry
+	HasMore bool
+	Issues  []ListIssue
 }
 
 type Target struct {

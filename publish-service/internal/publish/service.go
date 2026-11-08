@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +22,7 @@ type JobRepository interface {
 	Create(job publishtarget.Job) error
 	Save(job publishtarget.Job) error
 	Get(jobID string) (publishtarget.Job, error)
+	List() (publishtarget.JobListSnapshot, error)
 	WorkspacePath(jobID string) (string, error)
 	LogPath(jobID string) (string, error)
 }
@@ -161,6 +163,7 @@ func (s *Service) Start(_ context.Context, request publishtarget.StartRequest) (
 		State:          publishtarget.StateRunning,
 		Stage:          publishtarget.StageVerifyingArtifact,
 		CreatedAt:      now,
+		UpdatedAt:      now,
 		StartedAt:      &now,
 	}
 	if err := s.jobs.Create(job); err != nil {
@@ -197,6 +200,53 @@ func (s *Service) Status(_ context.Context, jobID string) (publishtarget.Job, er
 		}
 	}
 	return job, nil
+}
+
+func (s *Service) List(_ context.Context, request publishtarget.ListRequest) (publishtarget.ListResult, error) {
+	limit, states, err := validateListRequest(request)
+	if err != nil {
+		return publishtarget.ListResult{}, err
+	}
+	snapshot, err := s.jobs.List()
+	if err != nil {
+		return publishtarget.ListResult{}, &publishtarget.PublishError{
+			Code:    publishtarget.ErrorInternal,
+			Message: "could not list publish jobs",
+			Cause:   err,
+		}
+	}
+
+	items := make([]publishtarget.JobListEntry, 0, len(snapshot.Items))
+	for _, item := range snapshot.Items {
+		if len(states) > 0 {
+			if _, ok := states[item.Job.State]; !ok {
+				continue
+			}
+		}
+		if request.TargetID != "" && item.Job.TargetID != request.TargetID {
+			continue
+		}
+		items = append(items, item)
+	}
+	sort.Slice(items, func(i, j int) bool {
+		left, right := items[i].Job, items[j].Job
+		if !left.UpdatedAt.Equal(right.UpdatedAt) {
+			return left.UpdatedAt.After(right.UpdatedAt)
+		}
+		if !left.CreatedAt.Equal(right.CreatedAt) {
+			return left.CreatedAt.After(right.CreatedAt)
+		}
+		return left.JobID > right.JobID
+	})
+	hasMore := len(items) > limit
+	if hasMore {
+		items = items[:limit]
+	}
+	return publishtarget.ListResult{
+		Items:   items,
+		HasMore: hasMore,
+		Issues:  snapshot.Issues,
+	}, nil
 }
 
 func (s *Service) Artifact(ctx context.Context, jobID string) (publishtarget.PublishedArtifact, error) {
@@ -421,6 +471,33 @@ func invalidArgument(message string) error {
 		Code:    publishtarget.ErrorInvalidArgument,
 		Message: message,
 	}
+}
+
+func validateListRequest(request publishtarget.ListRequest) (int, map[publishtarget.State]struct{}, error) {
+	if request.TargetID != strings.TrimSpace(request.TargetID) {
+		return 0, nil, invalidArgument("target_id is invalid")
+	}
+	limit := request.Limit
+	if limit == 0 {
+		limit = 20
+	}
+	if limit < 1 || limit > 100 {
+		return 0, nil, invalidArgument("limit must be between 1 and 100")
+	}
+	if request.States != nil && len(request.States) == 0 {
+		return 0, nil, invalidArgument("states must not be empty")
+	}
+	states := make(map[publishtarget.State]struct{}, len(request.States))
+	for _, state := range request.States {
+		if !state.Valid() {
+			return 0, nil, invalidArgument("states contains an unknown state")
+		}
+		if _, exists := states[state]; exists {
+			return 0, nil, invalidArgument("states must not contain duplicates")
+		}
+		states[state] = struct{}{}
+	}
+	return limit, states, nil
 }
 
 func newJobID() (string, error) {
