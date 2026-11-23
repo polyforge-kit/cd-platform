@@ -157,9 +157,10 @@ func TestBuildListMCPContract(t *testing.T) {
 	emptyRequestID, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name: "build.start", Arguments: map[string]any{"target_id": "macos-electron", "request_id": ""},
 	})
-	if err != nil || !emptyRequestID.IsError || !strings.Contains(toolResultText(t, emptyRequestID), `"code":"invalid_argument"`) {
+	if err != nil || !emptyRequestID.IsError {
 		t.Fatalf("empty request_id result = %+v, err = %v", emptyRequestID, err)
 	}
+	requireStructuredToolError(t, emptyRequestID, buildtarget.ErrorInvalidArgument, "")
 	logResult, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "build.log", Arguments: map[string]any{
 		"job_id": "job-start", "after": 7, "limit_bytes": 32,
 	}})
@@ -177,23 +178,43 @@ func TestBuildListMCPContract(t *testing.T) {
 	if err := json.Unmarshal(artifactRaw, &artifact); err != nil || artifact.ProducerService != "build-service" || artifact.ProducerJobID != "job-start" {
 		t.Fatalf("build.artifact output = %+v, err = %v", artifact, err)
 	}
-	invalidLog, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name: "build.log", Arguments: map[string]any{"job_id": "job-start", "after": -1, "limit_bytes": 262145},
+	invalidOffset, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "build.log", Arguments: map[string]any{"job_id": "job-start", "after": -1},
 	})
-	if err != nil || !invalidLog.IsError || !strings.Contains(toolResultText(t, invalidLog), `"code":"invalid_log_offset"`) {
-		t.Fatalf("invalid log bounds result = %+v, err = %v", invalidLog, err)
+	if err != nil || !invalidOffset.IsError {
+		t.Fatalf("invalid log offset result = %+v, err = %v", invalidOffset, err)
 	}
+	requireStructuredToolError(t, invalidOffset, buildtarget.ErrorInvalidLogOffset, "")
+	invalidLimit, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "build.log", Arguments: map[string]any{"job_id": "job-start", "limit_bytes": 262145},
+	})
+	if err != nil || !invalidLimit.IsError {
+		t.Fatalf("invalid log limit result = %+v, err = %v", invalidLimit, err)
+	}
+	requireStructuredToolError(t, invalidLimit, buildtarget.ErrorInvalidArgument, "")
+
+	service.startErr = &buildtarget.BuildError{Code: buildtarget.ErrorInvalidTarget, Message: "target is not configured"}
+	invalidTarget, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "build.start", Arguments: map[string]any{"target_id": "missing"}})
+	if err != nil || !invalidTarget.IsError {
+		t.Fatalf("invalid target result = %+v, err = %v", invalidTarget, err)
+	}
+	requireStructuredToolError(t, invalidTarget, buildtarget.ErrorInvalidTarget, "")
+	service.startErr = &buildtarget.BuildError{Code: buildtarget.ErrorIdempotencyConflict, Message: "request_id conflict"}
+	conflict, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "build.start", Arguments: map[string]any{
+		"target_id": "macos-electron", "request_id": "pipeline-conflict:build",
+	}})
+	if err != nil || !conflict.IsError {
+		t.Fatalf("idempotency conflict result = %+v, err = %v", conflict, err)
+	}
+	requireStructuredToolError(t, conflict, buildtarget.ErrorIdempotencyConflict, "")
 	service.startErr = &buildtarget.BuildError{
 		Code: buildtarget.ErrorBuildBusy, Message: "build is running", ActiveJobID: "job-active",
 	}
 	busy, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "build.start", Arguments: map[string]any{"target_id": "macos-electron"}})
-	if err != nil || !busy.IsError || !strings.Contains(toolResultText(t, busy), `"active_job_id":"job-active"`) {
+	if err != nil || !busy.IsError {
 		t.Fatalf("build busy result = %+v, err = %v", busy, err)
 	}
-	busyStructured, ok := busy.StructuredContent.(map[string]any)
-	if !ok || busyStructured["active_job_id"] != "job-active" {
-		t.Fatalf("build busy structured content = %+v", busy.StructuredContent)
-	}
+	requireStructuredToolError(t, busy, buildtarget.ErrorBuildBusy, "job-active")
 }
 
 func schemaProperty(t *testing.T, tool *mcp.Tool, name string) map[string]any {
@@ -217,14 +238,21 @@ func schemaProperty(t *testing.T, tool *mcp.Tool, name string) map[string]any {
 	return property
 }
 
-func toolResultText(t *testing.T, result *mcp.CallToolResult) string {
+func requireStructuredToolError(t *testing.T, result *mcp.CallToolResult, code, activeJobID string) {
 	t.Helper()
-	if len(result.Content) == 0 {
-		t.Fatal("tool result has no content")
+	data, err := json.Marshal(result.StructuredContent)
+	if err != nil {
+		t.Fatal(err)
 	}
-	content, ok := result.Content[0].(*mcp.TextContent)
-	if !ok {
-		t.Fatalf("tool content type = %T", result.Content[0])
+	var output struct {
+		Code        string `json:"code"`
+		Message     string `json:"message"`
+		ActiveJobID string `json:"active_job_id,omitempty"`
 	}
-	return content.Text
+	if err := json.Unmarshal(data, &output); err != nil {
+		t.Fatalf("decode structured error: %v\n%s", err, data)
+	}
+	if output.Code != code || output.Message == "" || output.ActiveJobID != activeJobID {
+		t.Fatalf("structured error = %+v, want code=%q active_job_id=%q", output, code, activeJobID)
+	}
 }

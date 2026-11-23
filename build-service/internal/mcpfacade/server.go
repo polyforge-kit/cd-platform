@@ -167,7 +167,7 @@ func newServer(service BuildService) *mcp.Server {
 		return successResult(chunk), nil
 	})
 
-	mcp.AddTool(server, &mcp.Tool{
+	server.AddTool(&mcp.Tool{
 		Name:        "build.status",
 		Title:       "Get build status",
 		Description: "Read the current state and metadata of a build job.",
@@ -175,18 +175,24 @@ func newServer(service BuildService) *mcp.Server {
 			IdempotentHint: true,
 			ReadOnlyHint:   true,
 		},
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, input jobInput) (*mcp.CallToolResult, statusOutput, error) {
+		InputSchema:  mustSchema[jobInput](),
+		OutputSchema: mustSchema[statusOutput](),
+	}, func(ctx context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var input jobInput
+		if err := decodeInput(request, &input); err != nil {
+			return errorResult(toolError(buildtarget.ErrorInvalidArgument, "invalid build.status input", "")), nil
+		}
 		if strings.TrimSpace(input.JobID) == "" {
-			return nil, statusOutput{}, toolError(buildtarget.ErrorInvalidArgument, "job_id is required", "")
+			return errorResult(toolError(buildtarget.ErrorInvalidArgument, "job_id is required", "")), nil
 		}
 		job, err := service.Status(ctx, input.JobID)
 		if err != nil {
-			return nil, statusOutput{}, mapError(err)
+			return errorResult(mapError(err)), nil
 		}
-		return nil, statusFromJob(job, nil), nil
+		return successResult(statusFromJob(job, nil)), nil
 	})
 
-	mcp.AddTool(server, &mcp.Tool{
+	server.AddTool(&mcp.Tool{
 		Name:        "build.list",
 		Title:       "List build jobs",
 		Description: "Read recent persisted build jobs with optional state and target filters.",
@@ -194,11 +200,13 @@ func newServer(service BuildService) *mcp.Server {
 			IdempotentHint: true,
 			ReadOnlyHint:   true,
 		},
-	}, func(
-		ctx context.Context,
-		_ *mcp.CallToolRequest,
-		input listInput,
-	) (*mcp.CallToolResult, listOutput, error) {
+		InputSchema:  mustSchema[listInput](),
+		OutputSchema: mustSchema[listOutput](),
+	}, func(ctx context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var input listInput
+		if err := decodeInput(request, &input); err != nil {
+			return errorResult(toolError(buildtarget.ErrorInvalidArgument, "invalid build.list input", "")), nil
+		}
 		states := make([]buildtarget.State, len(input.States))
 		if input.States == nil {
 			states = nil
@@ -213,7 +221,7 @@ func newServer(service BuildService) *mcp.Server {
 			Limit:    input.Limit,
 		})
 		if err != nil {
-			return nil, listOutput{}, mapError(err)
+			return errorResult(mapError(err)), nil
 		}
 		items := make([]statusOutput, len(result.Items))
 		for index, item := range result.Items {
@@ -223,10 +231,10 @@ func newServer(service BuildService) *mcp.Server {
 		if issues == nil {
 			issues = []buildtarget.ListIssue{}
 		}
-		return nil, listOutput{Items: items, HasMore: result.HasMore, Issues: issues}, nil
+		return successResult(listOutput{Items: items, HasMore: result.HasMore, Issues: issues}), nil
 	})
 
-	mcp.AddTool(server, &mcp.Tool{
+	server.AddTool(&mcp.Tool{
 		Name:        "build.artifact",
 		Title:       "Get build artifact",
 		Description: "Read the local artifact path, size, and SHA-256 for a succeeded build.",
@@ -234,20 +242,26 @@ func newServer(service BuildService) *mcp.Server {
 			IdempotentHint: true,
 			ReadOnlyHint:   true,
 		},
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, input jobInput) (*mcp.CallToolResult, artifactOutput, error) {
+		InputSchema:  mustSchema[jobInput](),
+		OutputSchema: mustSchema[artifactOutput](),
+	}, func(ctx context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var input jobInput
+		if err := decodeInput(request, &input); err != nil {
+			return errorResult(toolError(buildtarget.ErrorInvalidArgument, "invalid build.artifact input", "")), nil
+		}
 		if strings.TrimSpace(input.JobID) == "" {
-			return nil, artifactOutput{}, toolError(buildtarget.ErrorInvalidArgument, "job_id is required", "")
+			return errorResult(toolError(buildtarget.ErrorInvalidArgument, "job_id is required", "")), nil
 		}
 		artifact, err := service.Artifact(ctx, input.JobID)
 		if err != nil {
-			return nil, artifactOutput{}, mapError(err)
+			return errorResult(mapError(err)), nil
 		}
-		return nil, artifactOutput{
+		return successResult(artifactOutput{
 			ProducerService: artifact.ProducerService,
 			ProducerJobID:   artifact.ProducerJobID,
 			Name:            artifact.Name, Path: artifact.Path, SizeBytes: artifact.SizeBytes,
 			SHA256: artifact.SHA256, ContentType: artifact.ContentType,
-		}, nil
+		}), nil
 	})
 
 	return server

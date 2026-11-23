@@ -424,7 +424,7 @@ func toolError(
 	session *mcp.ClientSession,
 	name string,
 	arguments map[string]any,
-) string {
+) toolErrorResult {
 	t.Helper()
 	result, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name:      name,
@@ -436,11 +436,27 @@ func toolError(
 	if !result.IsError {
 		t.Fatalf("%s unexpectedly succeeded: %+v", name, result.StructuredContent)
 	}
-	message := contentText(result)
-	if message == "" {
-		t.Fatalf("%s returned an empty error", name)
+	if result.StructuredContent == nil {
+		t.Fatalf("%s returned no structured error: %s", name, contentText(result))
 	}
-	return message
+	raw, err := json.Marshal(result.StructuredContent)
+	if err != nil {
+		t.Fatalf("marshal %s structured error: %v", name, err)
+	}
+	var output toolErrorResult
+	if err := json.Unmarshal(raw, &output); err != nil {
+		t.Fatalf("decode %s structured error: %v\n%s", name, err, raw)
+	}
+	if output.Code == "" || output.Message == "" {
+		t.Fatalf("%s returned incomplete structured error: %+v", name, output)
+	}
+	return output
+}
+
+type toolErrorResult struct {
+	Code        string `json:"code"`
+	Message     string `json:"message"`
+	ActiveJobID string `json:"active_job_id,omitempty"`
 }
 
 func contentText(result *mcp.CallToolResult) string {
@@ -452,14 +468,14 @@ func contentText(result *mcp.CallToolResult) string {
 	return ""
 }
 
-func requireToolError(t *testing.T, message string, code string, substrings ...string) {
+func requireToolError(t *testing.T, result toolErrorResult, code string, substrings ...string) {
 	t.Helper()
-	if !strings.Contains(message, code+":") {
-		t.Fatalf("tool error %q does not contain stable code %q", message, code)
+	if result.Code != code {
+		t.Fatalf("tool error code = %q, want %q; result=%+v", result.Code, code, result)
 	}
 	for _, substring := range substrings {
-		if !strings.Contains(message, substring) {
-			t.Fatalf("tool error %q does not contain %q", message, substring)
+		if !strings.Contains(result.Message, substring) && result.ActiveJobID != substring {
+			t.Fatalf("tool error %+v does not contain %q", result, substring)
 		}
 	}
 }

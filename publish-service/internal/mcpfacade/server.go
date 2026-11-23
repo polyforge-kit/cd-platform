@@ -177,7 +177,7 @@ func newServer(service PublishService) *mcp.Server {
 		return successResult(chunk), nil
 	})
 
-	mcp.AddTool(server, &mcp.Tool{
+	server.AddTool(&mcp.Tool{
 		Name:        "publish.status",
 		Title:       "Get publish status",
 		Description: "Read the current state and release metadata of a publish job.",
@@ -185,22 +185,24 @@ func newServer(service PublishService) *mcp.Server {
 			IdempotentHint: true,
 			ReadOnlyHint:   true,
 		},
-	}, func(
-		ctx context.Context,
-		_ *mcp.CallToolRequest,
-		input jobInput,
-	) (*mcp.CallToolResult, statusOutput, error) {
+		InputSchema:  mustSchema[jobInput](),
+		OutputSchema: mustSchema[statusOutput](),
+	}, func(ctx context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var input jobInput
+		if err := decodeInput(request, &input); err != nil {
+			return errorResult(toolError(publishtarget.ErrorInvalidArgument, "invalid publish.status input", "")), nil
+		}
 		if strings.TrimSpace(input.JobID) == "" {
-			return nil, statusOutput{}, toolError(publishtarget.ErrorInvalidArgument, "job_id is required", "")
+			return errorResult(toolError(publishtarget.ErrorInvalidArgument, "job_id is required", "")), nil
 		}
 		job, err := service.Status(ctx, input.JobID)
 		if err != nil {
-			return nil, statusOutput{}, mapError(err)
+			return errorResult(mapError(err)), nil
 		}
-		return nil, statusFromJob(job, nil), nil
+		return successResult(statusFromJob(job, nil)), nil
 	})
 
-	mcp.AddTool(server, &mcp.Tool{
+	server.AddTool(&mcp.Tool{
 		Name:        "publish.list",
 		Title:       "List publish jobs",
 		Description: "Read recent persisted publish jobs with optional state and target filters.",
@@ -208,11 +210,13 @@ func newServer(service PublishService) *mcp.Server {
 			IdempotentHint: true,
 			ReadOnlyHint:   true,
 		},
-	}, func(
-		ctx context.Context,
-		_ *mcp.CallToolRequest,
-		input listInput,
-	) (*mcp.CallToolResult, listOutput, error) {
+		InputSchema:  mustSchema[listInput](),
+		OutputSchema: mustSchema[listOutput](),
+	}, func(ctx context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var input listInput
+		if err := decodeInput(request, &input); err != nil {
+			return errorResult(toolError(publishtarget.ErrorInvalidArgument, "invalid publish.list input", "")), nil
+		}
 		states := make([]publishtarget.State, len(input.States))
 		if input.States == nil {
 			states = nil
@@ -227,7 +231,7 @@ func newServer(service PublishService) *mcp.Server {
 			Limit:    input.Limit,
 		})
 		if err != nil {
-			return nil, listOutput{}, mapError(err)
+			return errorResult(mapError(err)), nil
 		}
 		items := make([]statusOutput, len(result.Items))
 		for index, item := range result.Items {
@@ -237,10 +241,10 @@ func newServer(service PublishService) *mcp.Server {
 		if issues == nil {
 			issues = []publishtarget.ListIssue{}
 		}
-		return nil, listOutput{Items: items, HasMore: result.HasMore, Issues: issues}, nil
+		return successResult(listOutput{Items: items, HasMore: result.HasMore, Issues: issues}), nil
 	})
 
-	mcp.AddTool(server, &mcp.Tool{
+	server.AddTool(&mcp.Tool{
 		Name:        "publish.artifact",
 		Title:       "Get published artifact",
 		Description: "Read the local distributable path, size, SHA-256, and version for a succeeded publish.",
@@ -248,24 +252,26 @@ func newServer(service PublishService) *mcp.Server {
 			IdempotentHint: true,
 			ReadOnlyHint:   true,
 		},
-	}, func(
-		ctx context.Context,
-		_ *mcp.CallToolRequest,
-		input jobInput,
-	) (*mcp.CallToolResult, artifactOutput, error) {
+		InputSchema:  mustSchema[jobInput](),
+		OutputSchema: mustSchema[artifactOutput](),
+	}, func(ctx context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var input jobInput
+		if err := decodeInput(request, &input); err != nil {
+			return errorResult(toolError(publishtarget.ErrorInvalidArgument, "invalid publish.artifact input", "")), nil
+		}
 		if strings.TrimSpace(input.JobID) == "" {
-			return nil, artifactOutput{}, toolError(publishtarget.ErrorInvalidArgument, "job_id is required", "")
+			return errorResult(toolError(publishtarget.ErrorInvalidArgument, "job_id is required", "")), nil
 		}
 		artifact, err := service.Artifact(ctx, input.JobID)
 		if err != nil {
-			return nil, artifactOutput{}, mapError(err)
+			return errorResult(mapError(err)), nil
 		}
-		return nil, artifactOutput{
+		return successResult(artifactOutput{
 			ProducerService: artifact.ProducerService,
 			ProducerJobID:   artifact.ProducerJobID,
 			Name:            artifact.Name, Path: artifact.Path, SizeBytes: artifact.SizeBytes,
 			SHA256: artifact.SHA256, ContentType: artifact.ContentType, Version: artifact.Version,
-		}, nil
+		}), nil
 	})
 
 	return server
