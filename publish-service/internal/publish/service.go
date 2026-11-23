@@ -3,7 +3,9 @@ package publish
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -22,7 +24,9 @@ type JobRepository interface {
 	Create(job publishtarget.Job) error
 	Save(job publishtarget.Job) error
 	Get(jobID string) (publishtarget.Job, error)
+	FindByRequestID(requestID string) (publishtarget.Job, error)
 	List() (publishtarget.JobListSnapshot, error)
+	ReadLog(jobID string, after int64, limitBytes int) (publishtarget.LogChunk, error)
 	WorkspacePath(jobID string) (string, error)
 	LogPath(jobID string) (string, error)
 }
@@ -135,13 +139,43 @@ func (s *Service) Start(_ context.Context, request publishtarget.StartRequest) (
 		!filepath.IsAbs(request.ArtifactPath) {
 		return publishtarget.Job{}, invalidArgument("artifact_path must be an absolute path")
 	}
+	requestID := ""
+	if request.RequestID != nil {
+		requestID = *request.RequestID
+		if requestID == "" {
+			return publishtarget.Job{}, invalidArgument("request_id must not be empty when provided")
+		}
+		if err := publishtarget.ValidateRequestID(requestID); err != nil {
+			return publishtarget.Job{}, invalidArgument(err.Error())
+		}
+	}
+	input := publishtarget.StartInput{
+		TargetID: target.ID, ArtifactPath: request.ArtifactPath, ArtifactSHA256: request.ArtifactSHA256, ReleaseVersion: request.ReleaseVersion,
+	}
+	digest, err := startInputDigest(input)
+	if err != nil {
+		return publishtarget.Job{}, &publishtarget.PublishError{Code: publishtarget.ErrorInternal, Message: "could not digest publish input", Cause: err}
+	}
 
 	s.activeMu.Lock()
 	defer s.activeMu.Unlock()
+	if requestID != "" {
+		existing, err := s.jobs.FindByRequestID(requestID)
+		if err == nil {
+			if existing.RequestDigest != digest {
+				return publishtarget.Job{}, &publishtarget.PublishError{
+					Code: publishtarget.ErrorIdempotencyConflict, Message: "request_id is already bound to different publish input",
+				}
+			}
+			return existing, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return publishtarget.Job{}, &publishtarget.PublishError{Code: publishtarget.ErrorInternal, Message: "could not inspect publish request history", Cause: err}
+		}
+	}
 	if s.activeJobID != "" {
 		return publishtarget.Job{}, &publishtarget.PublishError{
-			Code:    publishtarget.ErrorPublishBusy,
-			Message: fmt.Sprintf("publish %s is already running", s.activeJobID),
+			Code: publishtarget.ErrorPublishBusy, Message: fmt.Sprintf("publish %s is already running", s.activeJobID), ActiveJobID: s.activeJobID,
 		}
 	}
 
@@ -160,11 +194,16 @@ func (s *Service) Start(_ context.Context, request publishtarget.StartRequest) (
 		TargetID:       target.ID,
 		PluginID:       target.Plugin,
 		ReleaseVersion: request.ReleaseVersion,
+		RequestID:      requestID,
 		State:          publishtarget.StateRunning,
 		Stage:          publishtarget.StageVerifyingArtifact,
 		CreatedAt:      now,
 		UpdatedAt:      now,
 		StartedAt:      &now,
+	}
+	if requestID != "" {
+		job.RequestDigest = digest
+		job.Input = &input
 	}
 	if err := s.jobs.Create(job); err != nil {
 		return publishtarget.Job{}, &publishtarget.PublishError{
@@ -260,14 +299,55 @@ func (s *Service) Artifact(ctx context.Context, jobID string) (publishtarget.Pub
 			Message: fmt.Sprintf("job %q has no ready artifact", job.JobID),
 		}
 	}
-	if err := s.artifacts.Resolve(job.JobID, *job.PublishedArtifact); err != nil {
+	artifact := *job.PublishedArtifact
+	if artifact.ProducerService == "" {
+		artifact.ProducerService = "publish-service"
+	}
+	if artifact.ProducerJobID == "" {
+		artifact.ProducerJobID = job.JobID
+	}
+	if artifact.ProducerService != "publish-service" || artifact.ProducerJobID != job.JobID {
+		return publishtarget.PublishedArtifact{}, &publishtarget.PublishError{
+			Code: publishtarget.ErrorArtifactNotReady, Message: fmt.Sprintf("artifact identity for job %q is invalid", jobID),
+		}
+	}
+	if err := s.artifacts.Resolve(job.JobID, artifact); err != nil {
 		return publishtarget.PublishedArtifact{}, &publishtarget.PublishError{
 			Code:    publishtarget.ErrorArtifactNotReady,
 			Message: fmt.Sprintf("artifact for job %q is not available", jobID),
 			Cause:   err,
 		}
 	}
-	return *job.PublishedArtifact, nil
+	return artifact, nil
+}
+
+func (s *Service) Log(_ context.Context, jobID string, after int64, limitBytes int) (publishtarget.LogChunk, error) {
+	jobID = strings.TrimSpace(jobID)
+	if err := publishtarget.ValidateJobID(jobID); err != nil {
+		return publishtarget.LogChunk{}, invalidArgument("job_id is invalid")
+	}
+	if after < 0 {
+		return publishtarget.LogChunk{}, &publishtarget.PublishError{Code: publishtarget.ErrorInvalidLogOffset, Message: "after must not be negative"}
+	}
+	if limitBytes == 0 {
+		limitBytes = publishtarget.DefaultLogLimitBytes
+	}
+	if limitBytes < 1 || limitBytes > publishtarget.MaxLogLimitBytes {
+		return publishtarget.LogChunk{}, invalidArgument(fmt.Sprintf("limit_bytes must be between 1 and %d", publishtarget.MaxLogLimitBytes))
+	}
+	chunk, err := s.jobs.ReadLog(jobID, after, limitBytes)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return publishtarget.LogChunk{}, &publishtarget.PublishError{Code: publishtarget.ErrorJobNotFound, Message: fmt.Sprintf("job %q was not found", jobID)}
+	case errors.Is(err, publishtarget.ErrLogNotReady):
+		return publishtarget.LogChunk{}, &publishtarget.PublishError{Code: publishtarget.ErrorLogNotReady, Message: fmt.Sprintf("log for job %q is not ready", jobID)}
+	case errors.Is(err, publishtarget.ErrInvalidLogOffset):
+		return publishtarget.LogChunk{}, &publishtarget.PublishError{Code: publishtarget.ErrorInvalidLogOffset, Message: "after is beyond the current log size"}
+	case err != nil:
+		return publishtarget.LogChunk{}, &publishtarget.PublishError{Code: publishtarget.ErrorInternal, Message: "could not read the publish log", Cause: err}
+	default:
+		return chunk, nil
+	}
 }
 
 func (s *Service) Wait(ctx context.Context) error {
@@ -506,4 +586,13 @@ func newJobID() (string, error) {
 		return "", err
 	}
 	return "publish-" + hex.EncodeToString(random[:]), nil
+}
+
+func startInputDigest(input publishtarget.StartInput) (string, error) {
+	data, err := json.Marshal(input)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), nil
 }

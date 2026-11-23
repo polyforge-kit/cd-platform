@@ -3,7 +3,9 @@ package build
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -23,7 +25,9 @@ type JobRepository interface {
 	Create(job buildtarget.Job) error
 	Save(job buildtarget.Job) error
 	Get(jobID string) (buildtarget.Job, error)
+	FindByRequestID(requestID string) (buildtarget.Job, error)
 	List() (buildtarget.JobListSnapshot, error)
+	ReadLog(jobID string, after int64, limitBytes int) (buildtarget.LogChunk, error)
 	WorkspacePath(jobID string) (string, error)
 	LogPath(jobID string) (string, error)
 }
@@ -101,8 +105,8 @@ func NewService(
 	}, nil
 }
 
-func (s *Service) Start(_ context.Context, targetID, ref string) (buildtarget.Job, error) {
-	targetID = strings.TrimSpace(targetID)
+func (s *Service) Start(_ context.Context, request buildtarget.StartRequest) (buildtarget.Job, error) {
+	targetID := strings.TrimSpace(request.TargetID)
 	target, ok := s.targets[targetID]
 	if !ok {
 		return buildtarget.Job{}, &buildtarget.BuildError{
@@ -111,6 +115,7 @@ func (s *Service) Start(_ context.Context, targetID, ref string) (buildtarget.Jo
 		}
 	}
 
+	ref := request.Ref
 	if ref != "" {
 		if err := validateRequestedRef(ref); err != nil {
 			return buildtarget.Job{}, &buildtarget.BuildError{
@@ -121,13 +126,41 @@ func (s *Service) Start(_ context.Context, targetID, ref string) (buildtarget.Jo
 	} else {
 		ref = target.Source.Ref
 	}
+	requestID := ""
+	if request.RequestID != nil {
+		requestID = *request.RequestID
+		if requestID == "" {
+			return buildtarget.Job{}, invalidArgument("request_id must not be empty when provided")
+		}
+		if err := buildtarget.ValidateRequestID(requestID); err != nil {
+			return buildtarget.Job{}, invalidArgument(err.Error())
+		}
+	}
+	input := buildtarget.StartInput{TargetID: target.ID, Ref: ref}
+	digest, err := startInputDigest(input)
+	if err != nil {
+		return buildtarget.Job{}, &buildtarget.BuildError{Code: buildtarget.ErrorInternal, Message: "could not digest build input", Cause: err}
+	}
 
 	s.activeMu.Lock()
 	defer s.activeMu.Unlock()
+	if requestID != "" {
+		existing, err := s.jobs.FindByRequestID(requestID)
+		if err == nil {
+			if existing.RequestDigest != digest {
+				return buildtarget.Job{}, &buildtarget.BuildError{
+					Code: buildtarget.ErrorIdempotencyConflict, Message: "request_id is already bound to different build input",
+				}
+			}
+			return existing, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return buildtarget.Job{}, &buildtarget.BuildError{Code: buildtarget.ErrorInternal, Message: "could not inspect build request history", Cause: err}
+		}
+	}
 	if s.activeJobID != "" {
 		return buildtarget.Job{}, &buildtarget.BuildError{
-			Code:    buildtarget.ErrorBuildBusy,
-			Message: fmt.Sprintf("build %s is already running", s.activeJobID),
+			Code: buildtarget.ErrorBuildBusy, Message: fmt.Sprintf("build %s is already running", s.activeJobID), ActiveJobID: s.activeJobID,
 		}
 	}
 
@@ -146,11 +179,16 @@ func (s *Service) Start(_ context.Context, targetID, ref string) (buildtarget.Jo
 		TargetID:     target.ID,
 		PluginID:     target.Plugin,
 		RequestedRef: ref,
+		RequestID:    requestID,
 		State:        buildtarget.StateRunning,
 		Stage:        buildtarget.StageFetching,
 		CreatedAt:    now,
 		UpdatedAt:    now,
 		StartedAt:    &now,
+	}
+	if requestID != "" {
+		job.RequestDigest = digest
+		job.Input = &input
 	}
 	if err := s.jobs.Create(job); err != nil {
 		return buildtarget.Job{}, &buildtarget.BuildError{
@@ -250,14 +288,55 @@ func (s *Service) Artifact(_ context.Context, jobID string) (buildtarget.Artifac
 			Message: fmt.Sprintf("job %q has no ready artifact", jobID),
 		}
 	}
-	if err := s.artifacts.Resolve(job.JobID, *job.Artifact); err != nil {
+	artifact := *job.Artifact
+	if artifact.ProducerService == "" {
+		artifact.ProducerService = "build-service"
+	}
+	if artifact.ProducerJobID == "" {
+		artifact.ProducerJobID = job.JobID
+	}
+	if artifact.ProducerService != "build-service" || artifact.ProducerJobID != job.JobID {
+		return buildtarget.Artifact{}, &buildtarget.BuildError{
+			Code: buildtarget.ErrorArtifactNotReady, Message: fmt.Sprintf("artifact identity for job %q is invalid", jobID),
+		}
+	}
+	if err := s.artifacts.Resolve(job.JobID, artifact); err != nil {
 		return buildtarget.Artifact{}, &buildtarget.BuildError{
 			Code:    buildtarget.ErrorArtifactNotReady,
 			Message: fmt.Sprintf("artifact for job %q is not available", jobID),
 			Cause:   err,
 		}
 	}
-	return *job.Artifact, nil
+	return artifact, nil
+}
+
+func (s *Service) Log(_ context.Context, jobID string, after int64, limitBytes int) (buildtarget.LogChunk, error) {
+	jobID = strings.TrimSpace(jobID)
+	if err := buildtarget.ValidateJobID(jobID); err != nil {
+		return buildtarget.LogChunk{}, invalidArgument("job_id is invalid")
+	}
+	if after < 0 {
+		return buildtarget.LogChunk{}, &buildtarget.BuildError{Code: buildtarget.ErrorInvalidLogOffset, Message: "after must not be negative"}
+	}
+	if limitBytes == 0 {
+		limitBytes = buildtarget.DefaultLogLimitBytes
+	}
+	if limitBytes < 1 || limitBytes > buildtarget.MaxLogLimitBytes {
+		return buildtarget.LogChunk{}, invalidArgument(fmt.Sprintf("limit_bytes must be between 1 and %d", buildtarget.MaxLogLimitBytes))
+	}
+	chunk, err := s.jobs.ReadLog(jobID, after, limitBytes)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return buildtarget.LogChunk{}, &buildtarget.BuildError{Code: buildtarget.ErrorJobNotFound, Message: fmt.Sprintf("job %q was not found", jobID)}
+	case errors.Is(err, buildtarget.ErrLogNotReady):
+		return buildtarget.LogChunk{}, &buildtarget.BuildError{Code: buildtarget.ErrorLogNotReady, Message: fmt.Sprintf("log for job %q is not ready", jobID)}
+	case errors.Is(err, buildtarget.ErrInvalidLogOffset):
+		return buildtarget.LogChunk{}, &buildtarget.BuildError{Code: buildtarget.ErrorInvalidLogOffset, Message: "after is beyond the current log size"}
+	case err != nil:
+		return buildtarget.LogChunk{}, &buildtarget.BuildError{Code: buildtarget.ErrorInternal, Message: "could not read the build log", Cause: err}
+	default:
+		return chunk, nil
+	}
 }
 
 // Wait blocks until all builds started by this service finish.
@@ -306,6 +385,7 @@ func (s *Service) run(job buildtarget.Job, target buildtarget.Target) {
 
 	secrets := sourceSecrets(target.Source)
 	log := secure.NewRedactingWriter(logFile, secrets...)
+	defer log.Flush()
 	fmt.Fprintf(log, "build %s target=%s plugin=%s ref=%s\n", job.JobID, job.TargetID, job.PluginID, job.RequestedRef)
 
 	commit, err := s.source.Fetch(ctx, target.Source, job.RequestedRef, workspace, log)
@@ -333,7 +413,7 @@ func (s *Service) run(job buildtarget.Job, target buildtarget.Target) {
 		SourceRef: job.RequestedRef,
 		CommitSHA: job.ResolvedCommit,
 		Settings:  target.Settings,
-		Log:       secure.NewRedactingWriter(logFile, secrets...),
+		Log:       log,
 		Env:       pluginEnv,
 	})
 	if err != nil {
@@ -474,4 +554,13 @@ func newJobID() (string, error) {
 		return "", err
 	}
 	return "job-" + hex.EncodeToString(random[:]), nil
+}
+
+func startInputDigest(input buildtarget.StartInput) (string, error) {
+	data, err := json.Marshal(input)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), nil
 }

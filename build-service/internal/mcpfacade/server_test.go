@@ -13,11 +13,25 @@ import (
 )
 
 type stubBuildService struct {
-	listRequest buildtarget.ListRequest
+	listRequest  buildtarget.ListRequest
+	startRequest buildtarget.StartRequest
+	startErr     error
+	logJobID     string
+	logAfter     int64
+	logLimit     int
 }
 
-func (s *stubBuildService) Start(context.Context, string, string) (buildtarget.Job, error) {
-	return buildtarget.Job{}, nil
+func (s *stubBuildService) Start(_ context.Context, request buildtarget.StartRequest) (buildtarget.Job, error) {
+	s.startRequest = request
+	if s.startErr != nil {
+		return buildtarget.Job{}, s.startErr
+	}
+	return buildtarget.Job{JobID: "job-start", State: buildtarget.StateRunning, CreatedAt: time.Now()}, nil
+}
+
+func (s *stubBuildService) Log(_ context.Context, jobID string, after int64, limit int) (buildtarget.LogChunk, error) {
+	s.logJobID, s.logAfter, s.logLimit = jobID, after, limit
+	return buildtarget.LogChunk{Text: "abc", NextAfter: 3, EOF: true}, nil
 }
 
 func (s *stubBuildService) Status(context.Context, string) (buildtarget.Job, error) {
@@ -25,7 +39,7 @@ func (s *stubBuildService) Status(context.Context, string) (buildtarget.Job, err
 }
 
 func (s *stubBuildService) Artifact(context.Context, string) (buildtarget.Artifact, error) {
-	return buildtarget.Artifact{}, nil
+	return buildtarget.Artifact{ProducerService: "build-service", ProducerJobID: "job-start"}, nil
 }
 
 func (s *stubBuildService) List(_ context.Context, request buildtarget.ListRequest) (buildtarget.ListResult, error) {
@@ -75,14 +89,27 @@ func TestBuildListMCPContract(t *testing.T) {
 	names := make([]string, 0, len(tools.Tools))
 	for _, tool := range tools.Tools {
 		names = append(names, tool.Name)
-		if tool.Name == "build.list" {
+		if tool.Name == "build.list" || tool.Name == "build.log" {
 			if tool.Annotations == nil || !tool.Annotations.ReadOnlyHint || !tool.Annotations.IdempotentHint {
 				t.Fatalf("build.list annotations = %+v", tool.Annotations)
 			}
 		}
+		if tool.Name == "build.start" {
+			property := schemaProperty(t, tool, "request_id")
+			if property["minLength"] != float64(1) || property["maxLength"] != float64(128) || property["pattern"] == "" {
+				t.Fatalf("request_id schema = %+v", property)
+			}
+		}
+		if tool.Name == "build.log" {
+			after := schemaProperty(t, tool, "after")
+			limit := schemaProperty(t, tool, "limit_bytes")
+			if after["minimum"] != float64(0) || limit["minimum"] != float64(1) || limit["maximum"] != float64(262144) {
+				t.Fatalf("build.log schema after=%+v limit=%+v", after, limit)
+			}
+		}
 	}
 	sort.Strings(names)
-	if got, want := strings.Join(names, ","), "build.artifact,build.list,build.start,build.status"; got != want {
+	if got, want := strings.Join(names, ","), "build.artifact,build.list,build.log,build.start,build.status"; got != want {
 		t.Fatalf("tool names = %q, want %q", got, want)
 	}
 
@@ -120,4 +147,84 @@ func TestBuildListMCPContract(t *testing.T) {
 	if err != nil || !emptyStates.IsError {
 		t.Fatalf("empty states result = %+v, err = %v", emptyStates, err)
 	}
+
+	started, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "build.start", Arguments: map[string]any{
+		"target_id": "macos-electron", "ref": "main", "request_id": "pipeline-7:build",
+	}})
+	if err != nil || started.IsError || service.startRequest.RequestID == nil || *service.startRequest.RequestID != "pipeline-7:build" {
+		t.Fatalf("build.start result = %+v, request = %+v, err = %v", started, service.startRequest, err)
+	}
+	emptyRequestID, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "build.start", Arguments: map[string]any{"target_id": "macos-electron", "request_id": ""},
+	})
+	if err != nil || !emptyRequestID.IsError || !strings.Contains(toolResultText(t, emptyRequestID), `"code":"invalid_argument"`) {
+		t.Fatalf("empty request_id result = %+v, err = %v", emptyRequestID, err)
+	}
+	logResult, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "build.log", Arguments: map[string]any{
+		"job_id": "job-start", "after": 7, "limit_bytes": 32,
+	}})
+	if err != nil || logResult.IsError || service.logJobID != "job-start" || service.logAfter != 7 || service.logLimit != 32 {
+		t.Fatalf("build.log result = %+v, err = %v", logResult, err)
+	}
+	artifactResult, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "build.artifact", Arguments: map[string]any{"job_id": "job-start"},
+	})
+	if err != nil || artifactResult.IsError {
+		t.Fatalf("build.artifact result = %+v, err = %v", artifactResult, err)
+	}
+	artifactRaw, _ := json.Marshal(artifactResult.StructuredContent)
+	var artifact artifactOutput
+	if err := json.Unmarshal(artifactRaw, &artifact); err != nil || artifact.ProducerService != "build-service" || artifact.ProducerJobID != "job-start" {
+		t.Fatalf("build.artifact output = %+v, err = %v", artifact, err)
+	}
+	invalidLog, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "build.log", Arguments: map[string]any{"job_id": "job-start", "after": -1, "limit_bytes": 262145},
+	})
+	if err != nil || !invalidLog.IsError || !strings.Contains(toolResultText(t, invalidLog), `"code":"invalid_log_offset"`) {
+		t.Fatalf("invalid log bounds result = %+v, err = %v", invalidLog, err)
+	}
+	service.startErr = &buildtarget.BuildError{
+		Code: buildtarget.ErrorBuildBusy, Message: "build is running", ActiveJobID: "job-active",
+	}
+	busy, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "build.start", Arguments: map[string]any{"target_id": "macos-electron"}})
+	if err != nil || !busy.IsError || !strings.Contains(toolResultText(t, busy), `"active_job_id":"job-active"`) {
+		t.Fatalf("build busy result = %+v, err = %v", busy, err)
+	}
+	busyStructured, ok := busy.StructuredContent.(map[string]any)
+	if !ok || busyStructured["active_job_id"] != "job-active" {
+		t.Fatalf("build busy structured content = %+v", busy.StructuredContent)
+	}
+}
+
+func schemaProperty(t *testing.T, tool *mcp.Tool, name string) map[string]any {
+	t.Helper()
+	data, err := json.Marshal(tool.InputSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema map[string]any
+	if err := json.Unmarshal(data, &schema); err != nil {
+		t.Fatal(err)
+	}
+	properties, ok := schema["properties"].(map[string]any)
+	if !ok {
+		t.Fatalf("tool %s schema has no properties: %+v", tool.Name, schema)
+	}
+	property, ok := properties[name].(map[string]any)
+	if !ok {
+		t.Fatalf("tool %s schema has no %s property: %+v", tool.Name, name, properties)
+	}
+	return property
+}
+
+func toolResultText(t *testing.T, result *mcp.CallToolResult) string {
+	t.Helper()
+	if len(result.Content) == 0 {
+		t.Fatal("tool result has no content")
+	}
+	content, ok := result.Content[0].(*mcp.TextContent)
+	if !ok {
+		t.Fatalf("tool content type = %T", result.Content[0])
+	}
+	return content.Text
 }

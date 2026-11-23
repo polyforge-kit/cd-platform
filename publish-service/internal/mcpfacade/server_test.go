@@ -13,11 +13,20 @@ import (
 )
 
 type stubPublishService struct {
-	listRequest publishtarget.ListRequest
+	listRequest  publishtarget.ListRequest
+	startRequest publishtarget.StartRequest
+	startErr     error
+	logJobID     string
+	logAfter     int64
+	logLimit     int
 }
 
-func (s *stubPublishService) Start(context.Context, publishtarget.StartRequest) (publishtarget.Job, error) {
-	return publishtarget.Job{}, nil
+func (s *stubPublishService) Start(_ context.Context, request publishtarget.StartRequest) (publishtarget.Job, error) {
+	s.startRequest = request
+	if s.startErr != nil {
+		return publishtarget.Job{}, s.startErr
+	}
+	return publishtarget.Job{JobID: "publish-start", State: publishtarget.StateRunning, CreatedAt: time.Now()}, nil
 }
 
 func (s *stubPublishService) Status(context.Context, string) (publishtarget.Job, error) {
@@ -25,7 +34,12 @@ func (s *stubPublishService) Status(context.Context, string) (publishtarget.Job,
 }
 
 func (s *stubPublishService) Artifact(context.Context, string) (publishtarget.PublishedArtifact, error) {
-	return publishtarget.PublishedArtifact{}, nil
+	return publishtarget.PublishedArtifact{ProducerService: "publish-service", ProducerJobID: "publish-start"}, nil
+}
+
+func (s *stubPublishService) Log(_ context.Context, jobID string, after int64, limit int) (publishtarget.LogChunk, error) {
+	s.logJobID, s.logAfter, s.logLimit = jobID, after, limit
+	return publishtarget.LogChunk{Text: "abc", NextAfter: 3, EOF: true}, nil
 }
 
 func (s *stubPublishService) List(_ context.Context, request publishtarget.ListRequest) (publishtarget.ListResult, error) {
@@ -75,14 +89,27 @@ func TestPublishListMCPContract(t *testing.T) {
 	names := make([]string, 0, len(tools.Tools))
 	for _, tool := range tools.Tools {
 		names = append(names, tool.Name)
-		if tool.Name == "publish.list" {
+		if tool.Name == "publish.list" || tool.Name == "publish.log" {
 			if tool.Annotations == nil || !tool.Annotations.ReadOnlyHint || !tool.Annotations.IdempotentHint {
 				t.Fatalf("publish.list annotations = %+v", tool.Annotations)
 			}
 		}
+		if tool.Name == "publish.start" {
+			property := schemaProperty(t, tool, "request_id")
+			if property["minLength"] != float64(1) || property["maxLength"] != float64(128) || property["pattern"] == "" {
+				t.Fatalf("request_id schema = %+v", property)
+			}
+		}
+		if tool.Name == "publish.log" {
+			after := schemaProperty(t, tool, "after")
+			limit := schemaProperty(t, tool, "limit_bytes")
+			if after["minimum"] != float64(0) || limit["minimum"] != float64(1) || limit["maximum"] != float64(262144) {
+				t.Fatalf("publish.log schema after=%+v limit=%+v", after, limit)
+			}
+		}
 	}
 	sort.Strings(names)
-	if got, want := strings.Join(names, ","), "publish.artifact,publish.list,publish.start,publish.status"; got != want {
+	if got, want := strings.Join(names, ","), "publish.artifact,publish.list,publish.log,publish.start,publish.status"; got != want {
 		t.Fatalf("tool names = %q, want %q", got, want)
 	}
 
@@ -120,4 +147,89 @@ func TestPublishListMCPContract(t *testing.T) {
 	if err != nil || !emptyStates.IsError {
 		t.Fatalf("empty states result = %+v, err = %v", emptyStates, err)
 	}
+
+	started, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "publish.start", Arguments: map[string]any{
+		"target_id": "macos-developer-id", "artifact_path": "/tmp/app.zip",
+		"artifact_sha256": strings.Repeat("a", 64), "version": "1.0.0", "request_id": "pipeline-7:publish",
+	}})
+	if err != nil || started.IsError || service.startRequest.RequestID == nil || *service.startRequest.RequestID != "pipeline-7:publish" {
+		t.Fatalf("publish.start result = %+v, request = %+v, err = %v", started, service.startRequest, err)
+	}
+	emptyRequestID, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "publish.start", Arguments: map[string]any{
+		"target_id": "macos-developer-id", "artifact_path": "/tmp/app.zip",
+		"artifact_sha256": strings.Repeat("a", 64), "version": "1.0.0", "request_id": "",
+	}})
+	if err != nil || !emptyRequestID.IsError || !strings.Contains(toolResultText(t, emptyRequestID), `"code":"invalid_argument"`) {
+		t.Fatalf("empty request_id result = %+v, err = %v", emptyRequestID, err)
+	}
+	logResult, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "publish.log", Arguments: map[string]any{
+		"job_id": "publish-start", "after": 7, "limit_bytes": 32,
+	}})
+	if err != nil || logResult.IsError || service.logJobID != "publish-start" || service.logAfter != 7 || service.logLimit != 32 {
+		t.Fatalf("publish.log result = %+v, err = %v", logResult, err)
+	}
+	artifactResult, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "publish.artifact", Arguments: map[string]any{"job_id": "publish-start"},
+	})
+	if err != nil || artifactResult.IsError {
+		t.Fatalf("publish.artifact result = %+v, err = %v", artifactResult, err)
+	}
+	artifactRaw, _ := json.Marshal(artifactResult.StructuredContent)
+	var artifact artifactOutput
+	if err := json.Unmarshal(artifactRaw, &artifact); err != nil || artifact.ProducerService != "publish-service" || artifact.ProducerJobID != "publish-start" {
+		t.Fatalf("publish.artifact output = %+v, err = %v", artifact, err)
+	}
+	invalidLog, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "publish.log", Arguments: map[string]any{"job_id": "publish-start", "after": -1, "limit_bytes": 262145},
+	})
+	if err != nil || !invalidLog.IsError || !strings.Contains(toolResultText(t, invalidLog), `"code":"invalid_log_offset"`) {
+		t.Fatalf("invalid log bounds result = %+v, err = %v", invalidLog, err)
+	}
+	service.startErr = &publishtarget.PublishError{
+		Code: publishtarget.ErrorPublishBusy, Message: "publish is running", ActiveJobID: "publish-active",
+	}
+	busy, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "publish.start", Arguments: map[string]any{
+		"target_id": "macos-developer-id", "artifact_path": "/tmp/app.zip",
+		"artifact_sha256": strings.Repeat("a", 64), "version": "1.0.0",
+	}})
+	if err != nil || !busy.IsError || !strings.Contains(toolResultText(t, busy), `"active_job_id":"publish-active"`) {
+		t.Fatalf("publish busy result = %+v, err = %v", busy, err)
+	}
+	busyStructured, ok := busy.StructuredContent.(map[string]any)
+	if !ok || busyStructured["active_job_id"] != "publish-active" {
+		t.Fatalf("publish busy structured content = %+v", busy.StructuredContent)
+	}
+}
+
+func schemaProperty(t *testing.T, tool *mcp.Tool, name string) map[string]any {
+	t.Helper()
+	data, err := json.Marshal(tool.InputSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema map[string]any
+	if err := json.Unmarshal(data, &schema); err != nil {
+		t.Fatal(err)
+	}
+	properties, ok := schema["properties"].(map[string]any)
+	if !ok {
+		t.Fatalf("tool %s schema has no properties: %+v", tool.Name, schema)
+	}
+	property, ok := properties[name].(map[string]any)
+	if !ok {
+		t.Fatalf("tool %s schema has no %s property: %+v", tool.Name, name, properties)
+	}
+	return property
+}
+
+func toolResultText(t *testing.T, result *mcp.CallToolResult) string {
+	t.Helper()
+	if len(result.Content) == 0 {
+		t.Fatal("tool result has no content")
+	}
+	content, ok := result.Content[0].(*mcp.TextContent)
+	if !ok {
+		t.Fatalf("tool content type = %T", result.Content[0])
+	}
+	return content.Text
 }

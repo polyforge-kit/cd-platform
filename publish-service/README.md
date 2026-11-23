@@ -6,9 +6,9 @@ target, stores the distributable archive, and exposes the workflow through MCP.
 
 ```text
 GitLab / local Git fixture
-  -> build-service : build.start / build.status / build.artifact / build.list
+  -> build-service : build.start / build.status / build.artifact / build.list / build.log
   -> artifact handoff : absolute path + lowercase SHA-256
-  -> publish-service : publish.start / publish.status / publish.artifact / publish.list
+  -> publish-service : publish.start / publish.status / publish.artifact / publish.list / publish.log
 ```
 
 The two services are independent Go modules. Their stable seam is a file path
@@ -91,7 +91,7 @@ not fall back to ad-hoc signing or skip notarization.
 
 ## MCP Tools
 
-The service exposes exactly four tools. Adding a publish target does not add
+The service exposes exactly five tools. Adding a publish target does not add
 or change the tool contract.
 
 ### `publish.start`
@@ -101,13 +101,19 @@ or change the tool contract.
   "target_id": "macos-developer-id",
   "artifact_path": "/absolute/path/to/PolyforgeElectronSample-macos.zip",
   "artifact_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-  "version": "1.2.3"
+  "version": "1.2.3",
+  "request_id": "<pipeline_run_id>:publish"
 }
 ```
 
-This is asynchronous and non-idempotent. The default concurrency is one publish
-job. A second start returns `publish_busy` with the active job ID and is not
-queued.
+This is asynchronous. The default concurrency is one publish job. A second
+start returns `publish_busy` with `active_job_id` and is not queued. Omitting
+`request_id` preserves the original non-idempotent behavior. A provided key
+must be 1-128 safe characters; the same key and exact normalized target,
+artifact path, artifact SHA-256, and version returns the persisted job across
+retries and restarts. Reusing the key with different input returns
+`idempotency_conflict`; an explicitly empty key is invalid. The exact input
+snapshot is durable in the publish job record.
 
 ### `publish.status`
 
@@ -125,7 +131,8 @@ metadata, published metadata, and a stable redacted error when applicable.
 ```
 
 Only a succeeded job can return its absolute artifact path, byte size, SHA-256,
-content type, and version.
+content type, version, and producer service/job identity. This tool only reads
+the named publish job; it never selects a latest build or publish artifact.
 
 ### `publish.list`
 
@@ -140,6 +147,18 @@ All fields are optional. `states` is a non-empty, duplicate-free OR filter;
 service-owned job-record, log, and artifact `evidence_refs`. A corrupt
 individual job record becomes a safe `corrupt_job_record` issue without hiding
 healthy jobs. The list does not verify artifact hashes or claim Apple trust.
+
+### `publish.log`
+
+```json
+{"job_id":"publish-...","after":0,"limit_bytes":65536}
+```
+
+The service resolves only the named job's owner-managed `publish.log`; callers
+cannot pass a path. `after` is a raw byte offset and `limit_bytes` accepts 1
+through 262144. The response contains redacted `text`, `next_after`, `eof`, and
+`truncated`. Partial lines at chunk boundaries are conservatively replaced with
+`[REDACTED]`. Log content is evidence and is never parsed into job state.
 
 ## macOS Release Sequence
 
@@ -190,7 +209,7 @@ Default automated integration uses a deterministic `.app` zip and an injected
 fake Apple command runner. It verifies:
 
 - `publish.start -> running -> succeeded -> publish.artifact`.
-- Exactly four MCP tools and their annotations.
+- Exactly five MCP tools, their annotations, and bounded input schemas.
 - `publish_busy`, `artifact_not_ready`, unknown targets, and unknown jobs.
 - Requested and copied source SHA-256.
 - Final zip contents, size, and SHA-256.

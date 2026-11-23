@@ -1,9 +1,11 @@
 package jobstore
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -16,7 +18,10 @@ import (
 	"github.com/xt-line/polyforge-kit/build-service/internal/buildtarget"
 )
 
-var jobIDPattern = regexp.MustCompile(`^job-[A-Za-z0-9-]+$`)
+var (
+	jobIDPattern         = regexp.MustCompile(`^job-[A-Za-z0-9-]+$`)
+	requestDigestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+)
 
 type Store struct {
 	root string
@@ -91,6 +96,131 @@ func (s *Store) Get(jobID string) (buildtarget.Job, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.readLocked(jobID)
+}
+
+func (s *Store) FindByRequestID(requestID string) (buildtarget.Job, error) {
+	if err := buildtarget.ValidateRequestID(requestID); err != nil || requestID == "" {
+		return buildtarget.Job{}, os.ErrNotExist
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	entries, err := os.ReadDir(s.root)
+	if err != nil {
+		return buildtarget.Job{}, fmt.Errorf("list jobs: %w", err)
+	}
+	var found *buildtarget.Job
+	for _, entry := range entries {
+		if !entry.IsDir() || !jobIDPattern.MatchString(entry.Name()) {
+			continue
+		}
+		job, err := s.readLocked(entry.Name())
+		if err != nil {
+			return buildtarget.Job{}, fmt.Errorf("read job %s: %w", entry.Name(), err)
+		}
+		if job.RequestID != requestID {
+			continue
+		}
+		if found != nil {
+			return buildtarget.Job{}, fmt.Errorf("request_id %q is not unique", requestID)
+		}
+		copy := job
+		found = &copy
+	}
+	if found == nil {
+		return buildtarget.Job{}, os.ErrNotExist
+	}
+	return *found, nil
+}
+
+func (s *Store) ReadLog(jobID string, after int64, limitBytes int) (buildtarget.LogChunk, error) {
+	if err := validateJobID(jobID); err != nil {
+		return buildtarget.LogChunk{}, err
+	}
+	if after < 0 || limitBytes < 1 || limitBytes > buildtarget.MaxLogLimitBytes {
+		return buildtarget.LogChunk{}, buildtarget.ErrInvalidLogOffset
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if _, err := s.readLocked(jobID); err != nil {
+		return buildtarget.LogChunk{}, err
+	}
+	jobDir := s.jobDir(jobID)
+	path := filepath.Join(jobDir, "build.log")
+	resolved, err := filepath.EvalSymlinks(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return buildtarget.LogChunk{}, buildtarget.ErrLogNotReady
+	}
+	if err != nil {
+		return buildtarget.LogChunk{}, fmt.Errorf("resolve build log: %w", err)
+	}
+	resolvedRoot, err := filepath.EvalSymlinks(jobDir)
+	if err != nil || !pathWithin(resolvedRoot, resolved) {
+		return buildtarget.LogChunk{}, fmt.Errorf("build log path is outside job directory")
+	}
+	file, err := os.Open(resolved)
+	if err != nil {
+		return buildtarget.LogChunk{}, fmt.Errorf("open build log: %w", err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return buildtarget.LogChunk{}, fmt.Errorf("build log is not a regular file")
+	}
+	if after > info.Size() {
+		return buildtarget.LogChunk{}, buildtarget.ErrInvalidLogOffset
+	}
+	readSize := int64(limitBytes)
+	if remaining := info.Size() - after; readSize > remaining {
+		readSize = remaining
+	}
+	buffer := make([]byte, int(readSize))
+	read, err := file.ReadAt(buffer, after)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return buildtarget.LogChunk{}, fmt.Errorf("read build log: %w", err)
+	}
+	next := after + int64(read)
+	eof := next >= info.Size()
+	text, err := redactPartialLogLines(file, buffer[:read], after, info.Size())
+	if err != nil {
+		return buildtarget.LogChunk{}, fmt.Errorf("redact build log boundaries: %w", err)
+	}
+	return buildtarget.LogChunk{Text: text, NextAfter: next, EOF: eof, Truncated: !eof}, nil
+}
+
+func redactPartialLogLines(file *os.File, data []byte, after, size int64) (string, error) {
+	if len(data) == 0 {
+		return "", nil
+	}
+	startsMidLine := false
+	if after > 0 {
+		previous := []byte{0}
+		if _, err := file.ReadAt(previous, after-1); err != nil {
+			return "", err
+		}
+		startsMidLine = previous[0] != '\n'
+	}
+	endsMidLine := after+int64(len(data)) < size && data[len(data)-1] != '\n'
+	start, end := 0, len(data)
+	prefix, suffix := "", ""
+	if startsMidLine {
+		newline := bytes.IndexByte(data, '\n')
+		if newline < 0 {
+			return "[REDACTED]", nil
+		}
+		start = newline + 1
+		prefix = "[REDACTED]\n"
+	}
+	if endsMidLine {
+		newline := bytes.LastIndexByte(data[start:], '\n')
+		if newline < 0 {
+			return prefix + "[REDACTED]", nil
+		}
+		end = start + newline + 1
+		suffix = "[REDACTED]"
+	}
+	return prefix + string(data[start:end]) + suffix, nil
 }
 
 func (s *Store) List() (buildtarget.JobListSnapshot, error) {
@@ -332,6 +462,15 @@ func validateJob(job buildtarget.Job, expectedID string) error {
 	}
 	if job.CreatedAt.IsZero() {
 		return fmt.Errorf("job record has zero created_at")
+	}
+	if job.RequestID == "" {
+		if job.RequestDigest != "" || job.Input != nil {
+			return fmt.Errorf("job record has incomplete idempotency metadata")
+		}
+	} else {
+		if err := buildtarget.ValidateRequestID(job.RequestID); err != nil || !requestDigestPattern.MatchString(job.RequestDigest) || job.Input == nil {
+			return fmt.Errorf("job record has invalid idempotency metadata")
+		}
 	}
 	return nil
 }

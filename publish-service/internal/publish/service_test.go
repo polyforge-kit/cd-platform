@@ -102,6 +102,8 @@ func TestSingleConcurrencySuccessAndArtifactNotReady(t *testing.T) {
 	}
 	if published.Name != "Sample-1.0.0-macos.zip" ||
 		published.Version != "1.0.0" ||
+		published.ProducerService != "publish-service" ||
+		published.ProducerJobID != first.JobID ||
 		published.SHA256 == "" ||
 		published.SizeBytes <= 0 {
 		t.Fatalf("published artifact = %+v", published)
@@ -114,6 +116,126 @@ func TestSingleConcurrencySuccessAndArtifactNotReady(t *testing.T) {
 	if second.JobID == first.JobID {
 		t.Fatalf("second job reused terminal job ID %q", second.JobID)
 	}
+	if err := service.Wait(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStartRequestIDIsIdempotentAndRecoverable(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	plugin := testPlugin{
+		id: "test-plugin",
+		publish: func(_ context.Context, request publishtarget.PublishRequest) (publishtarget.ArtifactCandidate, error) {
+			once.Do(func() { close(started) })
+			<-release
+			return writeCandidate(request.Workspace, "Sample-1.0.0-macos.zip")
+		},
+	}
+	service, sourcePath, sourceSHA := newTestService(t, plugin, nil)
+	request := validStartRequest(sourcePath, sourceSHA)
+	request.RequestID = stringPointer("pipeline-run-7:publish")
+
+	first, err := service.Start(context.Background(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	retry, err := service.Start(context.Background(), request)
+	if err != nil || retry.JobID != first.JobID {
+		t.Fatalf("retry = %+v, err = %v", retry, err)
+	}
+	conflict := request
+	conflict.ReleaseVersion = "1.0.1"
+	if _, err := service.Start(context.Background(), conflict); err == nil {
+		t.Fatal("conflicting request_id succeeded")
+	} else {
+		requireCode(t, err, publishtarget.ErrorIdempotencyConflict)
+	}
+	busyRequest := request
+	busyRequest.RequestID = nil
+	_, err = service.Start(context.Background(), busyRequest)
+	requireCode(t, err, publishtarget.ErrorPublishBusy, first.JobID)
+	var publishErr *publishtarget.PublishError
+	if !errors.As(err, &publishErr) || publishErr.ActiveJobID != first.JobID {
+		t.Fatalf("publish_busy active_job_id = %+v", publishErr)
+	}
+
+	close(release)
+	if err := service.Wait(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := service.Status(context.Background(), first.JobID)
+	if err != nil || stored.Input == nil || stored.Input.ArtifactPath != sourcePath || stored.RequestDigest == "" {
+		t.Fatalf("stored job = %+v, err = %v", stored, err)
+	}
+	reopenedJobs, err := jobstore.New(service.jobs.(*jobstore.Store).Root())
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets := []publishtarget.Target{{ID: "desktop", Plugin: plugin.ID(), Settings: json.RawMessage(`{}`)}}
+	restarted, err := New(targets, reopenedJobs, service.source, service.plugins, service.artifacts, Options{
+		PublishTimeout: time.Minute, NewJobID: sequentialPublishIDs(), Environment: service.environment,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := restarted.Start(context.Background(), request)
+	if err != nil || recovered.JobID != first.JobID {
+		t.Fatalf("recovered retry = %+v, err = %v", recovered, err)
+	}
+}
+
+func TestConcurrentDuplicateRequestIDCreatesOnePublish(t *testing.T) {
+	release := make(chan struct{})
+	plugin := testPlugin{
+		id: "test-plugin",
+		publish: func(_ context.Context, request publishtarget.PublishRequest) (publishtarget.ArtifactCandidate, error) {
+			<-release
+			return writeCandidate(request.Workspace, "Sample-1.0.0-macos.zip")
+		},
+	}
+	service, sourcePath, sourceSHA := newTestService(t, plugin, nil)
+	request := validStartRequest(sourcePath, sourceSHA)
+	request.RequestID = stringPointer("pipeline-concurrent:publish")
+
+	const callers = 8
+	results := make(chan publishtarget.Job, callers)
+	errorsFound := make(chan error, callers)
+	var group sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			job, err := service.Start(context.Background(), request)
+			if err != nil {
+				errorsFound <- err
+				return
+			}
+			results <- job
+		}()
+	}
+	group.Wait()
+	close(results)
+	close(errorsFound)
+	for err := range errorsFound {
+		t.Fatalf("concurrent start: %v", err)
+	}
+	jobID := ""
+	for job := range results {
+		if jobID == "" {
+			jobID = job.JobID
+		}
+		if job.JobID != jobID {
+			t.Fatalf("duplicate request created %q and %q", jobID, job.JobID)
+		}
+	}
+	snapshot, err := service.jobs.List()
+	if err != nil || len(snapshot.Items) != 1 {
+		t.Fatalf("jobs after concurrent starts = %+v, err = %v", snapshot, err)
+	}
+	close(release)
 	if err := service.Wait(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -205,6 +327,40 @@ func TestListRejectsInvalidRequests(t *testing.T) {
 		_, err := service.List(context.Background(), request)
 		requireCode(t, err, publishtarget.ErrorInvalidArgument)
 	}
+}
+
+func TestLogMapsStableErrors(t *testing.T) {
+	plugin := testPlugin{id: "test-plugin", publish: func(context.Context, publishtarget.PublishRequest) (publishtarget.ArtifactCandidate, error) {
+		return publishtarget.ArtifactCandidate{}, nil
+	}}
+	service, _, _ := newTestService(t, plugin, nil)
+	for _, test := range []struct {
+		jobID string
+		code  string
+	}{
+		{"publish-missing", publishtarget.ErrorJobNotFound},
+		{"../bad", publishtarget.ErrorInvalidArgument},
+	} {
+		_, err := service.Log(context.Background(), test.jobID, 0, 1)
+		requireCode(t, err, test.code)
+	}
+	store := service.jobs.(*jobstore.Store)
+	job := publishtarget.Job{
+		Version: 1, JobID: "publish-log-map", TargetID: "desktop", PluginID: "test-plugin",
+		ReleaseVersion: "1.0.0", State: publishtarget.StateRunning,
+		Stage: publishtarget.StageVerifyingArtifact, CreatedAt: time.Now(),
+	}
+	if err := store.Create(job); err != nil {
+		t.Fatal(err)
+	}
+	_, err := service.Log(context.Background(), job.JobID, 0, 1)
+	requireCode(t, err, publishtarget.ErrorLogNotReady)
+	logPath, _ := store.LogPath(job.JobID)
+	if err := os.WriteFile(logPath, []byte("x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = service.Log(context.Background(), job.JobID, 3, 1)
+	requireCode(t, err, publishtarget.ErrorInvalidLogOffset)
 }
 
 func TestSourceValidationFailureDoesNotInvokePlugin(t *testing.T) {
@@ -364,6 +520,8 @@ func TestStartAndStatusValidation(t *testing.T) {
 		{"bad version", func(request *publishtarget.StartRequest) { request.ReleaseVersion = "../bad" }, publishtarget.ErrorInvalidArgument},
 		{"bad sha", func(request *publishtarget.StartRequest) { request.ArtifactSHA256 = "ABC" }, publishtarget.ErrorInvalidArgument},
 		{"relative artifact", func(request *publishtarget.StartRequest) { request.ArtifactPath = "relative.zip" }, publishtarget.ErrorInvalidArgument},
+		{"bad request id", func(request *publishtarget.StartRequest) { request.RequestID = stringPointer("bad request") }, publishtarget.ErrorInvalidArgument},
+		{"empty request id", func(request *publishtarget.StartRequest) { request.RequestID = stringPointer("") }, publishtarget.ErrorInvalidArgument},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -571,6 +729,10 @@ func sequentialPublishIDs() func() (string, error) {
 func sha256Hex(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
+}
+
+func stringPointer(value string) *string {
+	return &value
 }
 
 func requireCode(t *testing.T, err error, code string, substrings ...string) {

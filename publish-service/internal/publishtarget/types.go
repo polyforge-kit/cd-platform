@@ -48,8 +48,11 @@ func (s Stage) Valid() bool {
 const (
 	ErrorInvalidArgument       = "invalid_argument"
 	ErrorInvalidTarget         = "invalid_target"
+	ErrorIdempotencyConflict   = "idempotency_conflict"
 	ErrorPublishBusy           = "publish_busy"
 	ErrorJobNotFound           = "job_not_found"
+	ErrorLogNotReady           = "log_not_ready"
+	ErrorInvalidLogOffset      = "invalid_log_offset"
 	ErrorSourceArtifactInvalid = "source_artifact_invalid"
 	ErrorArtifactNotReady      = "artifact_not_ready"
 	ErrorPrerequisiteMissing   = "prerequisite_missing"
@@ -57,10 +60,18 @@ const (
 	ErrorInternal              = "internal"
 )
 
+const (
+	DefaultLogLimitBytes = 64 * 1024
+	MaxLogLimitBytes     = 256 * 1024
+)
+
 var (
-	versionPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$`)
-	sha256Pattern  = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	jobIDPattern   = regexp.MustCompile(`^publish-[A-Za-z0-9-]+$`)
+	versionPattern      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$`)
+	sha256Pattern       = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	jobIDPattern        = regexp.MustCompile(`^publish-[A-Za-z0-9-]+$`)
+	requestIDPattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
+	ErrLogNotReady      = errors.New("publish log is not ready")
+	ErrInvalidLogOffset = errors.New("invalid publish log offset")
 )
 
 type JobError struct {
@@ -76,12 +87,28 @@ type SourceArtifact struct {
 }
 
 type PublishedArtifact struct {
-	Name        string `json:"name"`
-	Path        string `json:"path"`
-	SizeBytes   int64  `json:"size_bytes"`
-	SHA256      string `json:"sha256"`
-	ContentType string `json:"content_type"`
-	Version     string `json:"version,omitempty"`
+	ProducerService string `json:"producer_service"`
+	ProducerJobID   string `json:"producer_job_id"`
+	Name            string `json:"name"`
+	Path            string `json:"path"`
+	SizeBytes       int64  `json:"size_bytes"`
+	SHA256          string `json:"sha256"`
+	ContentType     string `json:"content_type"`
+	Version         string `json:"version,omitempty"`
+}
+
+type StartInput struct {
+	TargetID       string `json:"target_id"`
+	ArtifactPath   string `json:"artifact_path"`
+	ArtifactSHA256 string `json:"artifact_sha256"`
+	ReleaseVersion string `json:"version"`
+}
+
+type LogChunk struct {
+	Text      string `json:"text"`
+	NextAfter int64  `json:"next_after"`
+	EOF       bool   `json:"eof"`
+	Truncated bool   `json:"truncated"`
 }
 
 type Job struct {
@@ -90,6 +117,9 @@ type Job struct {
 	TargetID          string             `json:"target_id"`
 	PluginID          string             `json:"plugin_id"`
 	ReleaseVersion    string             `json:"release_version"`
+	RequestID         string             `json:"request_id,omitempty"`
+	RequestDigest     string             `json:"request_digest,omitempty"`
+	Input             *StartInput        `json:"input,omitempty"`
 	State             State              `json:"state"`
 	Stage             Stage              `json:"stage"`
 	CreatedAt         time.Time          `json:"created_at"`
@@ -152,6 +182,7 @@ type StartRequest struct {
 	ArtifactPath   string
 	ArtifactSHA256 string
 	ReleaseVersion string
+	RequestID      *string
 }
 
 type PublishRequest struct {
@@ -202,9 +233,10 @@ type CodedError interface {
 }
 
 type PublishError struct {
-	Code    string
-	Message string
-	Cause   error
+	Code        string
+	Message     string
+	ActiveJobID string
+	Cause       error
 }
 
 func (e *PublishError) Error() string {
@@ -236,6 +268,16 @@ func ValidateSHA256(value string) error {
 func ValidateJobID(jobID string) error {
 	if !jobIDPattern.MatchString(jobID) || strings.Contains(jobID, "..") {
 		return errors.New("invalid publish job id")
+	}
+	return nil
+}
+
+func ValidateRequestID(requestID string) error {
+	if requestID == "" {
+		return nil
+	}
+	if strings.TrimSpace(requestID) != requestID || !requestIDPattern.MatchString(requestID) {
+		return errors.New("request_id must be 1-128 safe characters")
 	}
 	return nil
 }

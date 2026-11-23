@@ -10,6 +10,10 @@
 - v1.2, 2026-11-08: define additive read-only discovery for build and publish
   jobs. This revision is spec-only; implementation waits for architecture
   review of this document plus the sibling `requirements.md` and `tasks.md`.
+- v1.3, 2026-11-23: formalize the Portal/Gateway seam with optional persisted
+  start idempotency, owner-resolved bounded log reads, and explicit artifact
+  producer identity. This supersedes earlier exact-four-tool and unconditional
+  non-idempotency statements.
 
 `build-service` remains governed by its existing service-level spec in
 `build-service/.kiro/specs/build-service/`. That spec records the accepted
@@ -48,8 +52,8 @@ The accepted build service currently provides:
 
 - One registered build target: `macos-electron`.
 - A real `npm ci` + project-local `electron-builder` + `ditto` plugin path.
-- Three implemented MCP tools: `build.start`, `build.status`,
-  `build.artifact`; v1.2 adds `build.list` without changing them.
+- Five implemented MCP tools: `build.start`, `build.status`, `build.artifact`,
+  `build.list`, and `build.log`.
 - Single-running-job semantics with `build_busy`, no queue.
 - Atomic JSON job persistence and restart recovery to `interrupted`.
 - Local artifact storage with path containment, size, and SHA-256.
@@ -60,9 +64,9 @@ The accepted build service currently provides:
 - Verification through a local Git fixture. Real GitLab and real
   maker/mako projects remain configuration work and are not claimed as tested.
 
-This iteration keeps start, status, artifact, target, and execution behavior as
-immutable inputs. It does not rename the existing build module, extract shared
-packages, or change build execution.
+The v1.3 seam changes start only additively through optional request
+idempotency and adds a read-only log tool. It does not rename the existing
+build module, extract shared packages, or change build execution.
 
 ### Read-Only Discovery Scope
 
@@ -78,6 +82,29 @@ No filter means “recent”. `states=["running"]` and `states=["failed"]` provi
 the other two required views; multiple states use OR semantics. These tools
 read the service's existing JSON job store; they do not infer liveness, trigger
 work, join build to publish, or query test state.
+
+### Portal/Gateway Seam
+
+Each service now exposes five tools by adding `build.log` or `publish.log`.
+`build.start` and `publish.start` accept an optional `request_id` matching
+`[A-Za-z0-9][A-Za-z0-9._:-]{0,127}`. Omission preserves legacy
+non-idempotent behavior; explicit empty input is invalid. The Gateway uses
+`<pipeline_run_id>:build` and `<pipeline_run_id>:publish`. The service persists
+the key, a SHA-256 digest of normalized input, and an exact input snapshot in
+the job record before returning success. A repeated key and digest returns the
+existing job, including after restart; a changed digest returns
+`idempotency_conflict` before the single-concurrency busy check.
+
+Log tools accept only `job_id`, optional raw byte offset `after`, and optional
+`limit_bytes` from 1 through 262144. The job store derives the path, rejects
+unknown jobs, missing logs, escaping paths, and invalid offsets, and returns
+`text`, `next_after`, `eof`, and `truncated`. Durable logs remain redacted;
+partial first or last lines at a byte boundary are conservatively hidden. Log
+content is evidence and never drives state or stage.
+
+Build and publish artifact results include producer service/job identity,
+absolute path, byte size, SHA-256, and content type. Publish still requires an
+explicit artifact path, SHA-256, and version and never selects a latest build.
 
 ### MVP Scope
 
@@ -105,7 +132,8 @@ only when Keychain credentials are supplied.
 
 ### Explicit Non-Goals
 
-- No build-service changes or artifact-store migration.
+- No build execution/plugin changes or artifact-store migration beyond the
+  explicit producer metadata required by the Portal seam.
 - No shared Go package for jobs, MCP, redaction, or artifact stores.
 - No App Store Connect app upload, Google Play upload, or Web deployment.
 - No iOS, Android, or Web placeholder plugins.
@@ -200,7 +228,7 @@ cd-platform/
       sourceartifact/             # allowed-root intake, copy, hash verification
       artifact/                   # final local artifact store
       jobstore/                   # publish job JSON persistence
-      mcpfacade/                  # four MCP tools after v1.2 implementation
+      mcpfacade/                  # five MCP tools after v1.3 implementation
       secure/                     # env allowlist and redacting writer
       plugins/macosdeveloper/     # first concrete publish plugin
     go.mod
@@ -581,8 +609,8 @@ returned candidate's filename and containment.
 The server uses `github.com/modelcontextprotocol/go-sdk v1.8.0` and serves
 streamable HTTP at `http://127.0.0.1:8911/mcp`.
 
-`build-service` remains at `http://127.0.0.1:8910/mcp`. v1.2 adds one tool to
-each service, so build and publish expose four tools each.
+`build-service` remains at `http://127.0.0.1:8910/mcp`. v1.3 adds one log tool
+to each service, so build and publish expose five tools each.
 
 ### `build.list` and `publish.list`
 
@@ -670,7 +698,9 @@ Output:
 }
 ```
 
-Non-idempotent. Each accepted request creates one job.
+Without `request_id`, each accepted request creates one job. With a valid
+`request_id`, retries use the persisted normalized-input digest and return the
+same job; changed input returns `idempotency_conflict`.
 
 ### `publish.status`
 
@@ -714,8 +744,11 @@ Only a succeeded job with a verified stored file can return this result.
 |---|---|---|
 | `invalid_argument` | Missing or malformed version/path/SHA/job ID | error with safe message |
 | `invalid_target` | Target is not configured | error |
-| `publish_busy` | Another publish job is running | error with active job ID |
+| `idempotency_conflict` | Reused request ID with different normalized input | error |
+| `publish_busy` | Another publish job is running | error with `active_job_id` |
 | `job_not_found` | Unknown publish job | error |
+| `log_not_ready` | Job exists but its durable log is not ready | error |
+| `invalid_log_offset` | Negative or beyond-EOF log offset | error |
 | `source_artifact_invalid` | Missing, outside allowed roots, not regular, empty, or SHA mismatch | error before plugin |
 | `artifact_not_ready` | Job not succeeded or final file unavailable | error |
 | `prerequisite_missing` | Apple tool, identity, or Keychain profile unavailable | error or startup error |
@@ -845,7 +878,7 @@ state ∈ {succeeded, failed, interrupted}
 - Missing identity/profile and malformed notary JSON returning
   `prerequisite_missing` or `publish_failed`.
 - Redaction across streamed log chunks and generated sentinel secrets.
-- MCP `tools/list` exactly four tools per service, input/output DTOs,
+- MCP `tools/list` exactly five tools per service, input/output DTOs,
   annotations, and error mappings.
 - Deterministic multi-state filtering, total ordering, limit/`has_more`,
   idempotent-save timestamps, legacy fallback, evidence refs, partial success
@@ -906,7 +939,7 @@ The CD acceptance sequence is:
 
 Add a concrete plugin package, plugin validation, startup assembly, target JSON,
 and target-specific tests. Keep the source artifact verifier, artifact store,
-and four MCP tool names unchanged. A target ID represents a release channel
+and five MCP tool names unchanged. A target ID represents a release channel
 and platform, never a new MCP tool.
 
 ### Release Catalog

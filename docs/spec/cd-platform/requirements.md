@@ -175,15 +175,15 @@ GitLab / local Git
 #### Acceptance Criteria
 
 1. THE Publish_Service SHALL expose a streamable HTTP MCP endpoint at `http://127.0.0.1:8911/mcp` by default.
-2. THE MCP_Facade SHALL expose exactly `publish.start`, `publish.status`, `publish.artifact`, and `publish.list`.
-3. `publish.start` SHALL accept `target_id`, `artifact_path`, `artifact_sha256`, and `version`, and return `job_id`, `state`, and `created_at`.
+2. THE MCP_Facade SHALL expose exactly `publish.start`, `publish.status`, `publish.artifact`, `publish.list`, and `publish.log`.
+3. `publish.start` SHALL accept `target_id`, `artifact_path`, `artifact_sha256`, `version`, and optional `request_id`, and return `job_id`, `state`, and `created_at`.
 4. `publish.status` SHALL accept `job_id` and return target, plugin, version, state, stage, source artifact metadata, timestamps including `updated_at`, redacted error, and published artifact metadata when available.
 5. `publish.artifact` SHALL accept `job_id` and return the published artifact name, absolute path, size, SHA-256, content type, and version.
-6. `publish.start` SHALL be marked non-idempotent; `publish.status`, `publish.artifact`, and `publish.list` SHALL be read-only and idempotent.
+6. `publish.start` SHALL remain a mutating tool with no unconditional idempotency hint; `publish.status`, `publish.artifact`, `publish.list`, and `publish.log` SHALL be read-only and idempotent.
 7. THE MCP_Facade SHALL map missing target, missing job, busy service, invalid source artifact, not-ready artifact, missing prerequisite, publish failure, and internal failure to stable error codes.
 8. THE MCP_Facade SHALL only validate wire inputs, call the publish core, and map results. It SHALL NOT contain signing, notarization, plugin, or release-channel business logic.
 9. Adding a new Publish_Target SHALL use a new `target_id` and SHALL NOT add a target-specific MCP tool.
-10. THE Publish_Service SHALL be callable by a real MCP streamable HTTP client for `tools/list` and all four tools.
+10. THE Publish_Service SHALL be callable by a real MCP client for `tools/list` and all five tools.
 11. `publish.list` SHALL implement the filtering, ordering, limit, evidence, recovery, and corruption semantics in Requirement 14 without requiring a `job_id`.
 
 ### Requirement 10: 凭据、安全与日志边界
@@ -209,7 +209,7 @@ GitLab / local Git
 
 #### Acceptance Criteria
 
-1. THE default test suite SHALL cover publish core, plugin orchestration, security redaction, path containment, state transitions, and all four MCP tools without requiring real Apple credentials.
+1. THE default test suite SHALL cover publish core, plugin orchestration, security redaction, path containment, state transitions, and all five MCP tools without requiring real Apple credentials.
 2. THE default integration test SHALL use a deterministic local app-zip fixture and injected fake Apple command executables to verify exact command sequencing and argv safety.
 3. THE fake toolchain SHALL produce a test-only distribution artifact, and the report SHALL clearly label it as not signed by a Developer ID and not notarized by Apple.
 4. THE suite SHALL include a credential-gated Real_Apple_Acceptance test that is skipped unless explicitly enabled and all required Keychain-backed credentials are present.
@@ -269,3 +269,18 @@ job，以便不依赖对话上下文保存 job ID，也能取得可追溯的全�
 12. EACH healthy list item SHALL include stable `evidence_refs` for actual existing regular files among its job record, build/publish log, and persisted artifact paths only when the resolved path remains inside the service-owned job/workspace/artifact roots. Absent, escaping, or non-regular files SHALL be omitted. Evidence refs SHALL be ordered by `kind` in `job_record`, `log`, `artifact` order and then by path ascending.
 13. List and status SHALL report service-local facts only. List MAY check local evidence-path existence but SHALL NOT probe Git/GitLab, child processes, Apple services, artifact hashes/content, or test-service state. Existing `build.artifact` and `publish.artifact` SHALL remain the file-integrity verification reads.
 14. THE first Leader integration SHALL use a cross-domain Skill to call both service-local list tools directly. THE CD_Platform SHALL NOT add a Gateway projection service, cross-service database, queue, Registry, UI, Agent loop, or automatic build/publish/test trigger for job discovery.
+
+### Requirement 15: Portal/Gateway 正式接缝
+
+**User Story:** 作为 Gateway 编排方，我需要在网络响应丢失和进程重启后安全重试启动，并按 job 读取可分页证据，而不重复创建任务或选择隐式 artifact。
+
+#### Acceptance Criteria
+
+1. THE Build_Service SHALL accept only the real target `macos-electron`; THE Publish_Service SHALL accept only `macos-developer-id` in the current runtime configuration.
+2. `build.start` and `publish.start` SHALL accept an optional `request_id` of 1 through 128 characters matching `[A-Za-z0-9][A-Za-z0-9._:-]*`; an omitted field SHALL preserve legacy non-idempotent behavior and an explicitly empty field SHALL return `invalid_argument`.
+3. BEFORE returning a newly created job, EACH service SHALL persist `request_id`, a SHA-256 digest of normalized start input, and the exact normalized input snapshot. The Gateway convention SHALL be `<pipeline_run_id>:build` and `<pipeline_run_id>:publish`.
+4. A repeated request ID with the same digest SHALL return the existing job before busy evaluation, including after restart. A repeated ID with different input SHALL return `idempotency_conflict`. An unrelated start while a job is running SHALL return `build_busy` or `publish_busy` with `active_job_id`; no queue SHALL be created.
+5. EACH service SHALL expose a read-only idempotent `*.log` tool accepting only `job_id`, optional `after >= 0`, and optional `limit_bytes` from 1 through 262144. The service SHALL derive the owner log path and SHALL NOT accept a caller path.
+6. Log results SHALL contain redacted `text`, `next_after`, `eof`, and `truncated`. Unknown jobs SHALL return `job_not_found`, missing logs `log_not_ready`, and invalid offsets `invalid_log_offset`. Partial first and last lines crossing byte chunks SHALL be conservatively redacted. Log text SHALL NOT determine job state or stage.
+7. Build and publish artifact results SHALL include producer service, producer job ID, absolute path, byte size, SHA-256, and content type. `publish.start` SHALL continue to require an explicit artifact path, SHA-256, and version and SHALL persist their exact normalized snapshot. No tool SHALL select a latest build implicitly.
+8. The implementation SHALL retain separate state and stage, real error codes, evidence refs, single concurrency, historical jobs, and the fake-Apple versus real-Apple verification boundary. It SHALL NOT add scheduler, cancel, retry, queue, Gateway changes, or new platform targets.

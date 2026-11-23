@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -268,6 +269,101 @@ func TestStoreConcurrentSavesRemainReadable(t *testing.T) {
 		if filepath.Ext(entry.Name()) == ".tmp" {
 			t.Fatalf("temporary file remained after atomic saves: %s", entry.Name())
 		}
+	}
+}
+
+func TestStoreFindByRequestIDSurvivesReopen(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "jobs")
+	store, err := New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := testJob("publish-idempotent", publishtarget.StateSucceeded, time.Now())
+	job.RequestID = "pipeline-42:publish"
+	job.RequestDigest = strings.Repeat("b", 64)
+	job.Input = &publishtarget.StartInput{
+		TargetID: "macos-developer-id", ArtifactPath: "/tmp/app.zip",
+		ArtifactSHA256: strings.Repeat("c", 64), ReleaseVersion: "1.0.0",
+	}
+	if err := store.Create(job); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found, err := reopened.FindByRequestID(job.RequestID)
+	if err != nil || found.JobID != job.JobID || found.RequestDigest != job.RequestDigest {
+		t.Fatalf("FindByRequestID = %+v, err = %v", found, err)
+	}
+	if _, err := reopened.FindByRequestID("pipeline-404:publish"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing request error = %v", err)
+	}
+}
+
+func TestStoreReadLogBoundaries(t *testing.T) {
+	store, err := New(filepath.Join(t.TempDir(), "jobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := testJob("publish-log", publishtarget.StateRunning, time.Now())
+	if err := store.Create(job); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ReadLog(job.JobID, 0, 4); !errors.Is(err, publishtarget.ErrLogNotReady) {
+		t.Fatalf("missing log error = %v", err)
+	}
+	logPath, err := store.LogPath(job.JobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logData := []byte("abc\ncredential=SECRET\nxyz\n")
+	if err := os.WriteFile(logPath, logData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	first, err := store.ReadLog(job.JobID, 0, 4)
+	if err != nil || first.Text != "abc\n" || first.NextAfter != 4 || first.EOF || !first.Truncated {
+		t.Fatalf("first chunk = %+v, err = %v", first, err)
+	}
+	middle, err := store.ReadLog(job.JobID, first.NextAfter, 10)
+	if err != nil || middle.Text != "[REDACTED]" || middle.NextAfter != 14 || middle.EOF || !middle.Truncated {
+		t.Fatalf("middle chunk = %+v, err = %v", middle, err)
+	}
+	last, err := store.ReadLog(job.JobID, middle.NextAfter, 20)
+	if err != nil || strings.Contains(last.Text, "SECRET") || last.Text != "[REDACTED]\nxyz\n" || !last.EOF || last.Truncated {
+		t.Fatalf("last chunk = %+v, err = %v", last, err)
+	}
+	if _, err := store.ReadLog(job.JobID, int64(len(logData)+1), 1); !errors.Is(err, publishtarget.ErrInvalidLogOffset) {
+		t.Fatalf("beyond EOF error = %v", err)
+	}
+	if _, err := store.ReadLog(job.JobID, 0, publishtarget.MaxLogLimitBytes+1); !errors.Is(err, publishtarget.ErrInvalidLogOffset) {
+		t.Fatalf("oversized limit error = %v", err)
+	}
+	if _, err := store.ReadLog("publish-missing", 0, 1); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unknown job error = %v", err)
+	}
+}
+
+func TestStoreReadLogRejectsEscapingSymlink(t *testing.T) {
+	dataDir := t.TempDir()
+	store, err := New(filepath.Join(dataDir, "jobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := testJob("publish-log-link", publishtarget.StateRunning, time.Now())
+	if err := store.Create(job); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(dataDir, "outside.log")
+	if err := os.WriteFile(outside, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logPath, _ := store.LogPath(job.JobID)
+	if err := os.Symlink(outside, logPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ReadLog(job.JobID, 0, 10); err == nil || errors.Is(err, publishtarget.ErrLogNotReady) {
+		t.Fatalf("escaping symlink error = %v", err)
 	}
 }
 

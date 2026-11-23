@@ -125,11 +125,13 @@ func (s *LocalStore) Put(
 		contentType = "application/octet-stream"
 	}
 	result := publishtarget.PublishedArtifact{
-		Name:        candidate.FileName,
-		Path:        destination,
-		SizeBytes:   written,
-		SHA256:      hex.EncodeToString(hash.Sum(nil)),
-		ContentType: contentType,
+		ProducerService: "publish-service",
+		ProducerJobID:   jobID,
+		Name:            candidate.FileName,
+		Path:            destination,
+		SizeBytes:       written,
+		SHA256:          hex.EncodeToString(hash.Sum(nil)),
+		ContentType:     contentType,
 	}
 	if err := s.Resolve(jobID, result); err != nil {
 		return publishtarget.PublishedArtifact{}, fmt.Errorf("verify stored artifact: %w", err)

@@ -262,6 +262,103 @@ func TestStoreListFailsWhenRootCannotBeScanned(t *testing.T) {
 	}
 }
 
+func TestStoreFindByRequestIDSurvivesReopen(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "jobs")
+	store, err := New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := testJob("job-idempotent", buildtarget.StateSucceeded, time.Now())
+	job.RequestID = "pipeline-42:build"
+	job.RequestDigest = strings.Repeat("a", 64)
+	job.Input = &buildtarget.StartInput{TargetID: "macos-electron", Ref: "main"}
+	if err := store.Create(job); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found, err := reopened.FindByRequestID(job.RequestID)
+	if err != nil || found.JobID != job.JobID || found.RequestDigest != job.RequestDigest {
+		t.Fatalf("FindByRequestID = %+v, err = %v", found, err)
+	}
+	if _, err := reopened.FindByRequestID("pipeline-404:build"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing request error = %v", err)
+	}
+}
+
+func TestStoreReadLogBoundaries(t *testing.T) {
+	store, err := New(filepath.Join(t.TempDir(), "jobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := testJob("job-log", buildtarget.StateRunning, time.Now())
+	if err := store.Create(job); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ReadLog(job.JobID, 0, 4); !errors.Is(err, buildtarget.ErrLogNotReady) {
+		t.Fatalf("missing log error = %v", err)
+	}
+	logPath, err := store.LogPath(job.JobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logData := []byte("abc\ncredential=SECRET\nxyz\n")
+	if err := os.WriteFile(logPath, logData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	first, err := store.ReadLog(job.JobID, 0, 4)
+	if err != nil || first.Text != "abc\n" || first.NextAfter != 4 || first.EOF || !first.Truncated {
+		t.Fatalf("first chunk = %+v, err = %v", first, err)
+	}
+	middle, err := store.ReadLog(job.JobID, first.NextAfter, 10)
+	if err != nil || middle.Text != "[REDACTED]" || middle.NextAfter != 14 || middle.EOF || !middle.Truncated {
+		t.Fatalf("middle chunk = %+v, err = %v", middle, err)
+	}
+	last, err := store.ReadLog(job.JobID, middle.NextAfter, 20)
+	if err != nil || strings.Contains(last.Text, "SECRET") || last.Text != "[REDACTED]\nxyz\n" || !last.EOF || last.Truncated {
+		t.Fatalf("last chunk = %+v, err = %v", last, err)
+	}
+	empty, err := store.ReadLog(job.JobID, int64(len(logData)), 1)
+	if err != nil || empty.Text != "" || !empty.EOF || empty.NextAfter != int64(len(logData)) {
+		t.Fatalf("EOF chunk = %+v, err = %v", empty, err)
+	}
+	if _, err := store.ReadLog(job.JobID, int64(len(logData)+1), 1); !errors.Is(err, buildtarget.ErrInvalidLogOffset) {
+		t.Fatalf("beyond EOF error = %v", err)
+	}
+	if _, err := store.ReadLog(job.JobID, 0, buildtarget.MaxLogLimitBytes+1); !errors.Is(err, buildtarget.ErrInvalidLogOffset) {
+		t.Fatalf("oversized limit error = %v", err)
+	}
+	if _, err := store.ReadLog("job-missing", 0, 1); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unknown job error = %v", err)
+	}
+}
+
+func TestStoreReadLogRejectsEscapingSymlink(t *testing.T) {
+	dataDir := t.TempDir()
+	store, err := New(filepath.Join(dataDir, "jobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := testJob("job-log-link", buildtarget.StateRunning, time.Now())
+	if err := store.Create(job); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(dataDir, "outside.log")
+	if err := os.WriteFile(outside, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logPath, _ := store.LogPath(job.JobID)
+	if err := os.Symlink(outside, logPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ReadLog(job.JobID, 0, 10); err == nil || errors.Is(err, buildtarget.ErrLogNotReady) {
+		t.Fatalf("escaping symlink error = %v", err)
+	}
+}
+
 func testJob(jobID string, state buildtarget.State, createdAt time.Time) buildtarget.Job {
 	return buildtarget.Job{
 		Version:      1,

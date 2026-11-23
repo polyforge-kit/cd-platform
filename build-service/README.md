@@ -74,15 +74,20 @@ release credential variables before starting child processes.
 
 ## MCP Tools
 
-The service exposes exactly four tools:
+The service exposes exactly five tools:
 
-- `build.start` with `{"target_id":"macos-electron","ref":"main"}`
+- `build.start` with `{"target_id":"macos-electron","ref":"main","request_id":"<pipeline_run_id>:build"}`
 - `build.status` with `{"job_id":"job-..."}`
 - `build.artifact` with `{"job_id":"job-..."}`
 - `build.list` with optional `states`, exact `target_id`, and `limit`
+- `build.log` with `job_id`, optional byte offset `after`, and optional `limit_bytes`
 
 `build.start` is asynchronous. The MVP runs at most one build at a time; another
-start returns `build_busy` with the active job ID and does not queue work.
+start returns `build_busy` with `active_job_id` and does not queue work. An
+omitted `request_id` preserves the original non-idempotent behavior. A provided
+key must be 1-128 safe characters; the same key and normalized target/ref
+returns the persisted job across retries and restarts, while different input
+returns `idempotency_conflict`. An explicitly empty key is invalid.
 Adding a future build target does not add or change MCP tools; callers use a
 different `target_id`.
 
@@ -94,6 +99,13 @@ defaults to 20 with a maximum of 100. Results use `items`, `has_more`, and
 Each healthy item includes existing, service-owned `evidence_refs`. A corrupt
 individual job record appears as a safe `corrupt_job_record` issue without
 hiding healthy jobs.
+
+`build.log` resolves only the selected job's service-owned `build.log`; callers
+cannot provide a path. `after` is a zero-based raw byte offset and
+`limit_bytes` defaults to 65536 with a maximum of 262144. The result contains
+redacted `text`, `next_after`, `eof`, and `truncated`. Partial lines at chunk
+boundaries are conservatively replaced with `[REDACTED]`. Log text is evidence,
+not a source of job state.
 
 ## Artifact
 
@@ -107,7 +119,8 @@ archives it with `ditto` as:
 The zip preserves the `.app` bundle structure. Before storing the artifact, the
 plugin verifies the unique bundle, `Info.plist`, arm64 Mach-O executable, and
 `Electron Framework.framework`. The platform then copies the zip into the
-artifact store and reports its absolute path, byte size, and SHA-256.
+artifact store and reports producer service/job identity, its absolute path,
+byte size, SHA-256, and content type.
 
 ## Data Layout
 
@@ -128,8 +141,8 @@ fail-closed if a valid job directory contains a corrupt record.
 ## Verification Boundary
 
 The integration test uses a local Git repository built from the minimal
-Electron fixture, then exercises `build.start`, `build.status`, and
-`build.artifact` through a real MCP streamable HTTP client. It verifies the
+Electron fixture, then exercises the MCP contract through a real streamable
+HTTP client. It verifies the
 arm64 app bundle, `Info.plist`, Mach-O executable, Electron Framework, archive
 size, and SHA-256.
 

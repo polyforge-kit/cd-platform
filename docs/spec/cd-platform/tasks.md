@@ -231,3 +231,17 @@ v1.2 transaction and remains gated on a new architecture review.
     behavior and retain the fake-Apple versus real-Apple verification boundary
   - Do not implement until architecture approves the v1.2 spec transaction
   - _Requirements: 1.2, 9.2-9.11, 14.1-14.14_
+
+- [x] 18. Implement the formal Portal/Gateway service seam
+  - Add optional persisted `request_id` idempotency to build and publish start,
+    with normalized input digests, exact input snapshots, restart recovery,
+    conflicts, and structured busy `active_job_id`
+  - Add owner-resolved bounded `build.log` and `publish.log` tools with stable
+    errors, byte cursors, conservative boundary redaction, and no state parsing
+  - Add explicit producer service/job identity to build and publish artifacts;
+    keep publish input path, SHA-256, and version explicit
+  - Add official MCP client schema/error tests, job-store recovery tests, and
+    log offset, containment, EOF, truncation, and split-sensitive-line tests
+  - Keep only `macos-electron` and `macos-developer-id`; do not add Gateway,
+    scheduler, cancel, retry, queue, or real Apple execution
+  - _Requirements: 15.1-15.8_

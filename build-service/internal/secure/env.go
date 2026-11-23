@@ -82,6 +82,23 @@ func (w *RedactingWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+func (w *RedactingWriter) Flush() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.pending) == 0 {
+		return nil
+	}
+	sanitized := bytes.Clone(w.pending)
+	for _, secret := range w.secrets {
+		sanitized = bytes.ReplaceAll(sanitized, []byte(secret), []byte("[REDACTED]"))
+	}
+	if _, err := w.target.Write(sanitized); err != nil {
+		return err
+	}
+	w.pending = nil
+	return nil
+}
+
 // safeWritePrefix retains only a trailing fragment that could become a secret
 // when the next write arrives. A secret split across writes therefore cannot
 // bypass redaction.

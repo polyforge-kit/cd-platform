@@ -112,11 +112,13 @@ func (s *Store) Put(ctx context.Context, jobID string, candidate buildtarget.Art
 		contentType = "application/octet-stream"
 	}
 	return buildtarget.Artifact{
-		Name:        candidate.FileName,
-		Path:        destination,
-		SizeBytes:   written,
-		SHA256:      hex.EncodeToString(hash.Sum(nil)),
-		ContentType: contentType,
+		ProducerService: "build-service",
+		ProducerJobID:   jobID,
+		Name:            candidate.FileName,
+		Path:            destination,
+		SizeBytes:       written,
+		SHA256:          hex.EncodeToString(hash.Sum(nil)),
+		ContentType:     contentType,
 	}, nil
 }
 

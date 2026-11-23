@@ -94,19 +94,23 @@ func TestSingleConcurrencyAndArtifactNotReady(t *testing.T) {
 	source := &controlledSource{started: make(chan struct{}, 1), release: make(chan struct{})}
 	service := newTestService(t, source, &successfulPlugin{}, t.TempDir())
 
-	first, err := service.Start(context.Background(), "desktop", "")
+	first, err := service.Start(context.Background(), buildtarget.StartRequest{TargetID: "desktop"})
 	if err != nil {
 		t.Fatalf("Start(first): %v", err)
 	}
 	<-source.started
 
-	_, err = service.Start(context.Background(), "desktop", "")
+	_, err = service.Start(context.Background(), buildtarget.StartRequest{TargetID: "desktop"})
 	var coded buildtarget.CodedError
 	if !errors.As(err, &coded) || coded.ErrorCode() != buildtarget.ErrorBuildBusy {
 		t.Fatalf("Start(second) error = %v, want build_busy", err)
 	}
 	if !strings.Contains(err.Error(), first.JobID) {
 		t.Fatalf("build_busy error does not include active job: %v", err)
+	}
+	var buildErr *buildtarget.BuildError
+	if !errors.As(err, &buildErr) || buildErr.ActiveJobID != first.JobID {
+		t.Fatalf("build_busy active_job_id = %+v", buildErr)
 	}
 	if _, err := service.Artifact(context.Background(), first.JobID); !errors.As(err, &coded) || coded.ErrorCode() != buildtarget.ErrorArtifactNotReady {
 		t.Fatalf("Artifact(running) error = %v, want artifact_not_ready", err)
@@ -122,6 +126,118 @@ func TestSingleConcurrencyAndArtifactNotReady(t *testing.T) {
 	}
 	if status.State != buildtarget.StateSucceeded || status.ResolvedCommit != strings.Repeat("a", 40) {
 		t.Fatalf("finished job = %+v", status)
+	}
+	if status.Artifact == nil || status.Artifact.ProducerService != "build-service" || status.Artifact.ProducerJobID != first.JobID {
+		t.Fatalf("artifact producer identity = %+v", status.Artifact)
+	}
+}
+
+func TestStartRequestIDIsIdempotentAndRecoverable(t *testing.T) {
+	dataDir := t.TempDir()
+	source := &controlledSource{started: make(chan struct{}, 1), release: make(chan struct{})}
+	plugin := &successfulPlugin{}
+	service := newTestService(t, source, plugin, dataDir)
+	request := buildtarget.StartRequest{TargetID: "desktop", RequestID: stringPointer("pipeline-run-7:build")}
+	for _, invalid := range []string{"", "bad request"} {
+		_, err := service.Start(context.Background(), buildtarget.StartRequest{TargetID: "desktop", RequestID: stringPointer(invalid)})
+		var coded buildtarget.CodedError
+		if !errors.As(err, &coded) || coded.ErrorCode() != buildtarget.ErrorInvalidArgument {
+			t.Fatalf("request_id %q error = %v", invalid, err)
+		}
+	}
+
+	first, err := service.Start(context.Background(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-source.started
+	retry, err := service.Start(context.Background(), request)
+	if err != nil || retry.JobID != first.JobID {
+		t.Fatalf("retry = %+v, err = %v", retry, err)
+	}
+	conflict := request
+	conflict.Ref = "release"
+	if _, err := service.Start(context.Background(), conflict); err == nil {
+		t.Fatal("conflicting request_id succeeded")
+	} else {
+		var coded buildtarget.CodedError
+		if !errors.As(err, &coded) || coded.ErrorCode() != buildtarget.ErrorIdempotencyConflict {
+			t.Fatalf("conflict error = %v", err)
+		}
+	}
+	if _, err := service.Start(context.Background(), buildtarget.StartRequest{TargetID: "desktop"}); err == nil {
+		t.Fatal("non-idempotent start bypassed busy slot")
+	}
+	close(source.release)
+	if err := service.Wait(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := service.Status(context.Background(), first.JobID)
+	if err != nil || stored.Input == nil || stored.Input.Ref != "main" || stored.RequestDigest == "" {
+		t.Fatalf("stored job = %+v, err = %v", stored, err)
+	}
+
+	reopenedJobs, err := jobstore.New(filepath.Join(dataDir, "jobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := NewService(
+		[]buildtarget.Target{testTarget("desktop", plugin.ID())}, reopenedJobs, immediateSource{},
+		staticPluginResolver{plugin: plugin}, service.artifacts,
+		Options{BuildTimeout: time.Minute, NewJobID: sequentialJobIDs()},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := restarted.Start(context.Background(), request)
+	if err != nil || recovered.JobID != first.JobID {
+		t.Fatalf("recovered retry = %+v, err = %v", recovered, err)
+	}
+}
+
+func TestConcurrentDuplicateRequestIDCreatesOneBuild(t *testing.T) {
+	source := &controlledSource{started: make(chan struct{}, 1), release: make(chan struct{})}
+	service := newTestService(t, source, &successfulPlugin{}, t.TempDir())
+	request := buildtarget.StartRequest{TargetID: "desktop", RequestID: stringPointer("pipeline-concurrent:build")}
+
+	const callers = 8
+	results := make(chan buildtarget.Job, callers)
+	errorsFound := make(chan error, callers)
+	var group sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			job, err := service.Start(context.Background(), request)
+			if err != nil {
+				errorsFound <- err
+				return
+			}
+			results <- job
+		}()
+	}
+	group.Wait()
+	close(results)
+	close(errorsFound)
+	for err := range errorsFound {
+		t.Fatalf("concurrent start: %v", err)
+	}
+	jobID := ""
+	for job := range results {
+		if jobID == "" {
+			jobID = job.JobID
+		}
+		if job.JobID != jobID {
+			t.Fatalf("duplicate request created %q and %q", jobID, job.JobID)
+		}
+	}
+	snapshot, err := service.jobs.List()
+	if err != nil || len(snapshot.Items) != 1 {
+		t.Fatalf("jobs after concurrent starts = %+v, err = %v", snapshot, err)
+	}
+	close(source.release)
+	if err := service.Wait(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -211,6 +327,45 @@ func TestListRejectsInvalidRequests(t *testing.T) {
 	}
 }
 
+func TestLogMapsStableErrors(t *testing.T) {
+	service := newTestService(t, immediateSource{}, &successfulPlugin{}, t.TempDir())
+	for _, test := range []struct {
+		jobID string
+		after int64
+		code  string
+	}{
+		{"job-missing", 0, buildtarget.ErrorJobNotFound},
+		{"../bad", 0, buildtarget.ErrorInvalidArgument},
+	} {
+		_, err := service.Log(context.Background(), test.jobID, test.after, 1)
+		var coded buildtarget.CodedError
+		if !errors.As(err, &coded) || coded.ErrorCode() != test.code {
+			t.Fatalf("Log(%q) error = %v, want %s", test.jobID, err, test.code)
+		}
+	}
+	store := service.jobs.(*jobstore.Store)
+	job := buildtarget.Job{
+		Version: 1, JobID: "job-log-map", TargetID: "desktop", PluginID: "test.plugin",
+		RequestedRef: "main", State: buildtarget.StateRunning, Stage: buildtarget.StageFetching, CreatedAt: time.Now(),
+	}
+	if err := store.Create(job); err != nil {
+		t.Fatal(err)
+	}
+	_, err := service.Log(context.Background(), job.JobID, 0, 1)
+	var coded buildtarget.CodedError
+	if !errors.As(err, &coded) || coded.ErrorCode() != buildtarget.ErrorLogNotReady {
+		t.Fatalf("missing log error = %v", err)
+	}
+	logPath, _ := store.LogPath(job.JobID)
+	if err := os.WriteFile(logPath, []byte("x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = service.Log(context.Background(), job.JobID, 3, 1)
+	if !errors.As(err, &coded) || coded.ErrorCode() != buildtarget.ErrorInvalidLogOffset {
+		t.Fatalf("bad offset error = %v", err)
+	}
+}
+
 func TestPluginReceivesEnvironmentWithoutSourceCredentials(t *testing.T) {
 	const tokenEnv = "POLYFORGE_BUILD_TEST_TOKEN"
 	t.Setenv(tokenEnv, "token-sentinel-plugin-boundary")
@@ -225,7 +380,7 @@ func TestPluginReceivesEnvironmentWithoutSourceCredentials(t *testing.T) {
 	targets[0].Source.TokenEnv = tokenEnv
 	service = newServiceWithTargets(t, targets, immediateSource{}, plugin, t.TempDir())
 
-	job, err := service.Start(context.Background(), "desktop", "")
+	job, err := service.Start(context.Background(), buildtarget.StartRequest{TargetID: "desktop"})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -290,7 +445,7 @@ func TestProperty5TokenSentinelNeverPersistedOrReturned(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	job, err := service.Start(context.Background(), "desktop", "")
+	job, err := service.Start(context.Background(), buildtarget.StartRequest{TargetID: "desktop"})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -376,6 +531,10 @@ func sequentialJobIDs() func() (string, error) {
 		next++
 		return fmt.Sprintf("job-test-%d", next), nil
 	}
+}
+
+func stringPointer(value string) *string {
+	return &value
 }
 
 func (s *Service) targetsSnapshot() ([]buildtarget.Target, error) {
